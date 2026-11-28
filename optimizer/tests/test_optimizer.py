@@ -321,13 +321,17 @@ ingress:
                     ("/app.js", "application/javascript"),
                     ("/healthz", "application/json"),
                 ):
-                    with opener.open(f"http://127.0.0.1:{port}{path}", timeout=3) as resp:
+                    req_s = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        headers={"Connection": "close"},
+                    )
+                    with opener.open(req_s, timeout=3) as resp:
                         self.assertEqual(resp.status, 200)
                         self.assertIn(expected_ct, resp.headers.get("Content-Type", ""))
 
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/routes",
-                    headers={"Authorization": "Bearer tok123"},
+                    headers={"Authorization": "Bearer tok123", "Connection": "close"},
                 )
                 with opener.open(req, timeout=3) as resp:
                     self.assertEqual(resp.status, 200)
