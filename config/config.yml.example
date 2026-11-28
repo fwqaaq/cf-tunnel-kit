@@ -1,0 +1,12 @@
+# Copy to config/config.yml and replace the tunnel UUID and hostnames.
+tunnel: 00000000-0000-0000-0000-000000000000
+credentials-file: /etc/cloudflared/00000000-0000-0000-0000-000000000000.json
+
+ingress:
+  - hostname: nas.example.com
+    service: http://127.0.0.1:5666
+  - hostname: cf-opt.example.com
+    service: http://127.0.0.1:18099
+  - hostname: ssh.example.com
+    service: ssh://127.0.0.1:22
+  - service: http_status:404

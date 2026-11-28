@@ -1,0 +1,340 @@
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+
+APP_DIR = Path(__file__).resolve().parent.parent / "app"
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+from config import AuthManager, StateStore
+from dns_server import PreferredDNSServer, build_dns_response, parse_dns_question
+from engine import OptimizerEngine
+from routes_mgr import (
+    RoutesManager,
+    normalize_hostname,
+    parse_config_yml,
+    render_config_yml,
+    validate_service_url,
+)
+from service_discovery import discover_services, parse_proc_net_tcp
+from tunnel_mgr import TunnelManager, render_edge_env
+from tunnel_scanner import parse_prometheus_metrics, select_best_edges, should_auto_switch
+from web import create_server
+
+
+def _make_dns_query(domain: str, qtype: int = 1, txid: int = 0x1234) -> bytes:
+    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+    qname = b"".join(bytes([len(p)]) + p.encode("ascii") for p in domain.split(".")) + b"\x00"
+    return header + qname + struct.pack("!HH", qtype, 1)
+
+
+class FakeDocker:
+    def __init__(self, fail=False):
+        self.restarts = 0
+        self.fail = fail
+
+    def restart_container(self, name, stop_timeout=5):
+        self.restarts += 1
+        if self.fail:
+            return False, "mock restart error"
+        return True, "restarted"
+
+
+class OptimizerUnitTests(unittest.TestCase):
+    def test_render_edge_env_validation(self):
+        out = render_edge_env("http2", "4", ["198.41.200.33:7844", "2606:4700:a8::1"])
+        self.assertIn("CF_PROTOCOL=http2", out)
+        self.assertIn("CF_EDGE_IP_VERSION=4", out)
+        self.assertIn("CF_EDGES=198.41.200.33:7844,[2606:4700:a8::1]:7844", out)
+
+        with self.assertRaises(ValueError):
+            render_edge_env("badproto", "auto", [])
+        with self.assertRaises(ValueError):
+            render_edge_env("auto", "auto", ["198.41.200.33:7844; rm -rf /"])
+
+    def test_prometheus_parser(self):
+        sample = """
+cloudflared_tunnel_ha_connections 4
+cloudflared_tunnel_total_requests 42
+cloudflared_tunnel_request_errors 1
+cloudflared_tunnel_server_locations{connection_id="0",edge_location="lax07"} 1
+cloudflared_tunnel_server_locations{connection_id="1",edge_location="lax13"} 1
+quic_client_smoothed_rtt{conn_index="0"} 180
+quic_client_smoothed_rtt{conn_index="1"} 200
+"""
+        m = parse_prometheus_metrics(sample)
+        self.assertTrue(m["reachable"])
+        self.assertEqual(m["ha_connections"], 4)
+        self.assertEqual(m["avg_smoothed_rtt_ms"], 190.0)
+        self.assertEqual(m["protocol_detected"], "quic")
+        self.assertEqual(len(m["locations"]), 2)
+
+    def test_hysteresis_and_cooldown(self):
+        cands = [
+            {"region": "region1", "family": "v4", "endpoint": "198.41.192.1:7844", "avg_ms": 170.0, "jitter_ms": 1.0, "loss_pct": 0.0, "ok": True},
+            {"region": "region2", "family": "v4", "endpoint": "198.41.200.1:7844", "avg_ms": 172.0, "jitter_ms": 1.0, "loss_pct": 0.0, "ok": True},
+            {"region": "region1", "family": "v4", "endpoint": "198.41.192.2:7844", "avg_ms": 180.0, "jitter_ms": 1.0, "loss_pct": 0.0, "ok": True},
+            {"region": "region2", "family": "v4", "endpoint": "198.41.200.2:7844", "avg_ms": 200.0, "jitter_ms": 1.0, "loss_pct": 0.0, "ok": True},
+        ]
+        best = select_best_edges(cands, "4", count=2)
+        settings = {"tunnel_improve_threshold_ms": 15.0, "tunnel_cooldown_min": 30, "tunnel_degraded_rtt_ms": 280.0}
+        live_ok = {"reachable": True, "ha_connections": 4, "avg_smoothed_rtt_ms": 185.0}
+
+        ok, _ = should_auto_switch({"mode": "manual", "active_edges": ["198.41.200.2:7844"]}, settings, cands, best, live_ok, now_ts=10000)
+        self.assertFalse(ok)
+
+        ok, _ = should_auto_switch({"mode": "auto", "active_edges": ["198.41.200.2:7844"], "last_switch_at": 9500}, settings, cands, best, live_ok, now_ts=10000)
+        self.assertFalse(ok)
+
+        ok, _ = should_auto_switch({"mode": "auto", "active_edges": ["198.41.200.2:7844"], "last_switch_at": 5000}, settings, cands, best, live_ok, now_ts=10000)
+        self.assertTrue(ok)
+
+        ok, _ = should_auto_switch({"mode": "auto", "active_edges": ["198.41.192.2:7844"], "last_switch_at": 5000}, settings, cands, best, live_ok, now_ts=10000)
+        self.assertFalse(ok)
+
+        ok, _ = should_auto_switch({"mode": "auto", "active_edges": ["198.41.192.2:7844"], "last_switch_at": 9990}, settings, cands, best, {"reachable": True, "ha_connections": 1}, now_ts=10000)
+        self.assertTrue(ok)
+
+    def test_tunnel_manager_success_and_rollback(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            store = StateStore(p / "state.json")
+            fake_docker = FakeDocker()
+            mgr = TunnelManager(
+                config_dir=p,
+                verify_host="nas.example.com",
+                docker_client=fake_docker,
+                metrics_reader=lambda _url: {"reachable": True, "ha_connections": 4, "avg_smoothed_rtt_ms": 178.0},
+                http_prober=lambda _h, _ip: (True, 200),
+            )
+            res = mgr.apply(store, "manual", "http2", "4", ["198.41.200.33:7844"], "test", verify_timeout=2)
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["rolled_back"])
+            self.assertIn("CF_EDGES=198.41.200.33:7844", (p / "edge.env").read_text())
+
+            mgr_fail = TunnelManager(
+                config_dir=p,
+                verify_host="nas.example.com",
+                docker_client=fake_docker,
+                metrics_reader=lambda _url: {"reachable": True, "ha_connections": 0},
+                http_prober=lambda _h, _ip: (False, 0),
+            )
+            res2 = mgr_fail.apply(store, "manual", "quic", "4", ["198.51.100.1:7844"], "bad edge", verify_timeout=2)
+            self.assertFalse(res2["ok"])
+            self.assertTrue(res2["rolled_back"])
+            self.assertIn("CF_EDGES=198.41.200.33:7844", (p / "edge.env").read_text())
+            self.assertIn("CF_PROTOCOL=http2", (p / "edge.env").read_text())
+
+    def test_dns_packet_encoding_and_ipv6_suppression(self):
+        q_a = _make_dns_query("nas.example.com", qtype=1)
+        parsed = parse_dns_question(q_a)
+        self.assertIsNotNone(parsed)
+        _, _, qname, qtype, _, qend = parsed
+        self.assertEqual(qname, "nas.example.com")
+        self.assertEqual(qtype, 1)
+
+        resp_a = build_dns_response(q_a, qend, 1, "162.159.135.42", ttl=60)
+        txid, _, _, an, _, _ = struct.unpack("!HHHHHH", resp_a[:12])
+        self.assertEqual(txid, 0x1234)
+        self.assertEqual(an, 1)
+        self.assertEqual(resp_a[-4:], socket.inet_pton(socket.AF_INET, "162.159.135.42"))
+
+        q_aaaa = _make_dns_query("nas.example.com", qtype=28)
+        _, _, _, _, _, qend6 = parse_dns_question(q_aaaa)
+        resp_aaaa = build_dns_response(q_aaaa, qend6, 28, "162.159.135.42", ttl=60)
+        _, _, _, an6, _, _ = struct.unpack("!HHHHHH", resp_aaaa[:12])
+        self.assertEqual(an6, 0)
+
+    def test_auth_manager(self):
+        auth = AuthManager(password="s3cr3t!", token="tok_abc", cookie_secret="sec")
+        self.assertTrue(auth.verify_password("s3cr3t!"))
+        self.assertFalse(auth.verify_password("wrong"))
+        self.assertTrue(auth.verify_bearer("Bearer tok_abc"))
+        self.assertFalse(auth.verify_bearer("Bearer bad"))
+
+        cval = auth.issue_session_value(now_ts=1000)
+        self.assertTrue(auth.verify_session_cookie(f"cf_opt_session={cval}", now_ts=1500))
+        self.assertFalse(auth.verify_session_cookie(f"cf_opt_session={cval}", now_ts=1000 + auth.TTL_SECONDS + 10))
+        self.assertFalse(auth.verify_session_cookie(f"cf_opt_session={cval}tamper", now_ts=1500))
+
+    def test_routes_yml_parse_render_and_validation(self):
+        h, warn = normalize_hostname("sub2api", "example.com")
+        self.assertEqual(h, "sub2api.example.com")
+        self.assertEqual(warn, "")
+
+        h2, warn2 = normalize_hostname("a.b.example.com", "example.com")
+        self.assertEqual(h2, "a.b.example.com")
+        self.assertIn("Universal SSL", warn2)
+
+        with self.assertRaises(ValueError):
+            normalize_hostname("example.com", "example.com")
+        with self.assertRaises(ValueError):
+            normalize_hostname("evil.other.org", "example.com")
+        with self.assertRaises(ValueError):
+            validate_service_url("http://127.0.0.1:8080\n  - service: bad")
+        with self.assertRaises(ValueError):
+            validate_service_url("ftp://127.0.0.1:21")
+
+        self.assertEqual(validate_service_url("https://127.0.0.1:5667"), "https://127.0.0.1:5667")
+
+        sample_yml = """tunnel: 00000000-0000-0000-0000-000000000000
+credentials-file: /etc/cloudflared/00000000-0000-0000-0000-000000000000.json
+
+ingress:
+  - hostname: nas.example.com
+    service: http://127.0.0.1:5666
+  - hostname: tls.example.com
+    service: https://127.0.0.1:5667
+    originRequest:
+      noTLSVerify: true
+      httpHostHeader: nas.local
+  - service: http_status:404
+"""
+        parsed = parse_config_yml(sample_yml)
+        self.assertEqual(parsed["tunnel"], "00000000-0000-0000-0000-000000000000")
+        self.assertEqual(len(parsed["routes"]), 2)
+        self.assertTrue(parsed["routes"][1]["no_tls_verify"])
+        self.assertEqual(parsed["routes"][1]["http_host_header"], "nas.local")
+
+        rerendered = render_config_yml(parsed)
+        reparsed = parse_config_yml(rerendered)
+        self.assertEqual(reparsed["routes"], parsed["routes"])
+        self.assertIn("- service: http_status:404", rerendered)
+
+    def test_routes_manager_upsert_protected_and_rollback(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "config.yml").write_text(
+                "tunnel: tid-1\ncredentials-file: /etc/cloudflared/tid-1.json\n\ningress:\n"
+                "  - hostname: nas.example.com\n    service: http://127.0.0.1:5666\n"
+                "  - hostname: cf-opt.example.com\n    service: http://127.0.0.1:18099\n"
+                "  - service: http_status:404\n",
+                encoding="utf-8",
+            )
+            store = StateStore(p / "state.json")
+            fake_docker = FakeDocker()
+            dns_calls = []
+
+            mgr = RoutesManager(
+                config_dir=p,
+                base_domain="example.com",
+                docker_client=fake_docker,
+                metrics_reader=lambda _u: {"reachable": True, "ha_connections": 4},
+                validator=lambda _b, _y: (True, "OK"),
+                dns_router=lambda _b, _c, _t, h, ov: (dns_calls.append((h, ov)) or (True, "Added CNAME")),
+            )
+
+            res_prot = mgr.delete_route(store, "cf-opt.example.com", confirm_protected=False)
+            self.assertFalse(res_prot["ok"])
+            self.assertTrue(res_prot.get("needs_confirm"))
+
+            res_add = mgr.upsert_route(store, "sub2api", "http://127.0.0.1:18080", bind_dns=True, verify_timeout=2)
+            self.assertTrue(res_add["ok"])
+            self.assertEqual(dns_calls, [("sub2api.example.com", False)])
+            self.assertIn("sub2api.example.com", mgr.get_hostnames())
+
+            mgr_fail = RoutesManager(
+                config_dir=p,
+                base_domain="example.com",
+                docker_client=fake_docker,
+                metrics_reader=lambda _u: {"reachable": True, "ha_connections": 0},
+                validator=lambda _b, _y: (True, "OK"),
+                dns_router=lambda _b, _c, _t, h, ov: (True, "OK"),
+            )
+            res_rb = mgr_fail.delete_route(store, "sub2api.example.com", verify_timeout=2)
+            self.assertFalse(res_rb["ok"])
+            self.assertTrue(res_rb["rolled_back"])
+            self.assertIn("sub2api.example.com", mgr.get_hostnames())
+
+    def test_service_discovery_and_dynamic_dns_hosts(self):
+        proc_sample = (
+            "  sl  local_address rem_address   st\n"
+            "   0: 00000000:1622 00000000:0000 0A\n"
+            "   1: 00000000:0016 00000000:0000 0A\n"
+            "   2: 00000000:1FBB 00000000:0000 0A\n"
+        )
+        ports = parse_proc_net_tcp(proc_sample)
+        self.assertEqual(ports, {5666, 22, 8123})
+
+        containers = [
+            {
+                "Names": ["/sub2api"],
+                "Image": "weishaw/sub2api:latest",
+                "Status": "Up 6 days",
+                "HostConfig": {"NetworkMode": "bridge"},
+                "Ports": [{"PublicPort": 18080, "PrivatePort": 8080, "Type": "tcp"}],
+            },
+            {
+                "Names": ["/crowdsec_web_ui"],
+                "Image": "ghcr.io/theduffman85/crowdsec-web-ui:latest",
+                "Status": "Up 6 days",
+                "HostConfig": {"NetworkMode": "bridge"},
+                "Ports": [{"PublicPort": 7480, "PrivatePort": 3000, "Type": "tcp"}],
+            },
+            {
+                "Names": ["/homeassistant"],
+                "Image": "ghcr.nju.edu.cn/hasscc/hacn:stable",
+                "Status": "Up 6 days",
+                "HostConfig": {"NetworkMode": "host"},
+                "Ports": [],
+            },
+        ]
+        routes = [{"hostname": "nas.example.com", "service": "http://127.0.0.1:5666"}]
+        svcs = discover_services(routes=routes, containers_override=containers, host_ports_override=ports)
+        by_port = {s["port"]: s for s in svcs}
+        self.assertEqual(by_port[18080]["category"], "recommended")
+        self.assertEqual(by_port[7480]["category"], "sensitive")
+        self.assertEqual(by_port[8123]["name"], "homeassistant")
+        self.assertEqual(by_port[5666]["exposed_hostnames"], ["nas.example.com"])
+
+        dynamic_hosts = ["nas.example.com"]
+        dns_srv = PreferredDNSServer(port=0, managed_hosts=lambda: dynamic_hosts, get_active_ip=lambda: "104.17.145.203")
+        dynamic_hosts.append("sub2api.example.com")
+        q = _make_dns_query("sub2api.example.com", qtype=1)
+        resp = dns_srv.handle_packet(q)
+        self.assertIsNotNone(resp)
+        self.assertEqual(resp[-4:], socket.inet_pton(socket.AF_INET, "104.17.145.203"))
+
+    def test_web_static_assets_and_auth(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            store = StateStore(p / "state.json")
+            auth = AuthManager(password="pw", token="tok123", cookie_secret="sec")
+            tmgr = TunnelManager(config_dir=p, docker_client=FakeDocker())
+            rmgr = RoutesManager(config_dir=p, base_domain="example.com", docker_client=FakeDocker())
+            eng = OptimizerEngine(store=store, tunnel_mgr=tmgr, routes_mgr=rmgr)
+            srv = create_server(0, auth, store, eng, web_dir=WEB_DIR)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                for path, expected_ct in (
+                    ("/", "text/html"),
+                    ("/styles.css", "text/css"),
+                    ("/app.js", "application/javascript"),
+                    ("/healthz", "application/json"),
+                ):
+                    with opener.open(f"http://127.0.0.1:{port}{path}", timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertIn(expected_ct, resp.headers.get("Content-Type", ""))
+
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/routes",
+                    headers={"Authorization": "Bearer tok123"},
+                )
+                with opener.open(req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

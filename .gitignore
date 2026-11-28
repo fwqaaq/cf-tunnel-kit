@@ -1,0 +1,25 @@
+# Private environment & deployment overrides
+.env
+.deploy.env
+
+# Cloudflare Tunnel credentials & live config
+config/cert.pem
+config/*.json
+config/config.yml
+config/config.yml.bak
+config/edge.env
+config/edge.env.bak
+config/*.tmp
+
+# Runtime optimizer state & secrets
+optimizer/state/
+
+# Downloaded binaries & build artifacts
+build/
+optimizer/bin/
+
+# Python & OS caches
+__pycache__/
+*.py[cod]
+.DS_Store
+*.swp

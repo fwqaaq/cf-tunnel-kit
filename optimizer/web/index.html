@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CF Optimizer · Cloudflare Tunnel 双段优选与路由控制台</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+
+<div id="loginView" class="login-box hidden">
+  <h2>CF Optimizer 登录</h2>
+  <p class="sub" id="loginSubtitle" style="margin:0 0 16px">Cloudflare Tunnel 双段优选与路由控制面板</p>
+  <form id="loginForm">
+    <input id="pwdInput" type="password" placeholder="请输入管理密码" style="width:100%;margin-bottom:12px" autocomplete="current-password" required>
+    <button type="submit" class="primary" style="width:100%;padding:9px">登录面板</button>
+    <p id="loginErr" style="color:var(--err);font-size:12px;margin:8px 0 0"></p>
+  </form>
+</div>
+
+<div id="appView" class="wrap hidden">
+  <header>
+    <div class="brand">
+      <div id="healthDot" class="dot"></div>
+      <div>
+        <h1>CF Optimizer · Cloudflare Tunnel 控制台</h1>
+        <div class="sub" id="subtitle">双段自动/手动优选 · 域名路由管理 · 内置优选 DNS</div>
+      </div>
+    </div>
+    <div class="row">
+      <button onclick="loadStatus(true)">刷新状态</button>
+      <button class="primary" id="btnScanAll" onclick="triggerScan('all')">全链路立即测速</button>
+      <button onclick="logout()">退出</button>
+    </div>
+  </header>
+
+  <div class="grid2">
+    <!-- Eyeball Card -->
+    <div class="card">
+      <div class="card-h">
+        <span class="card-title">① 访客端优选节点（Eyeball IP）</span>
+        <span id="ebModeBadge" class="badge auto">自动择优</span>
+      </div>
+      <div class="big" id="ebActiveIp">--</div>
+      <div class="kv">
+        <div><label>命中机房</label><span id="ebColo">--</span></div>
+        <div><label>实测 TTFB</label><span id="ebTtfb">--</span></div>
+        <div><label>下载速度</label><span id="ebSpeed">--</span></div>
+      </div>
+      <div class="row">
+        <button class="primary sm" id="btnScanEb" onclick="triggerScan('eyeball')">立即测速 (CloudflareST)</button>
+        <button class="sm" onclick="selectEyeball('auto')">恢复自动择优</button>
+        <span class="sub" id="ebScanTime"></span>
+      </div>
+    </div>
+
+    <!-- Tunnel Edge Card -->
+    <div class="card">
+      <div class="card-h">
+        <span class="card-title">② 回源节点（Tunnel Edge）</span>
+        <span id="tnModeBadge" class="badge auto">自动择优</span>
+      </div>
+      <div class="edge-list" id="tnActiveEdges"></div>
+      <div class="kv">
+        <div><label>活跃连接 / 机房</label><span id="tnHa">--</span></div>
+        <div><label>实时平滑 RTT</label><span id="tnRtt">--</span></div>
+        <div><label>生效协议</label><span id="tnProtoLive">--</span></div>
+      </div>
+      <div class="row" style="margin-bottom:10px">
+        <span class="sub">协议:</span>
+        <div class="pills" id="protoPills">
+          <button data-v="auto" onclick="quickTunnelOpt('protocol','auto')">auto</button>
+          <button data-v="quic" onclick="quickTunnelOpt('protocol','quic')">quic</button>
+          <button data-v="http2" onclick="quickTunnelOpt('protocol','http2')">http2</button>
+        </div>
+        <span class="sub">IP 栈:</span>
+        <div class="pills" id="ipvPills">
+          <button data-v="auto" onclick="quickTunnelOpt('ip_version','auto')">双栈</button>
+          <button data-v="4" onclick="quickTunnelOpt('ip_version','4')">IPv4</button>
+          <button data-v="6" onclick="quickTunnelOpt('ip_version','6')">IPv6</button>
+        </div>
+      </div>
+      <div class="row">
+        <button class="primary sm" id="btnScanTn" onclick="triggerScan('tunnel')">扫描 40 个回源节点</button>
+        <button class="sm" onclick="selectTunnelMode('auto')">恢复自动择优</button>
+        <button class="sm warn" onclick="selectTunnelMode('cf-default')">退回 CF 默认</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="active" data-tab="routes" onclick="switchTab('routes')">域名路由配置</button>
+    <button data-tab="eyeball" onclick="switchTab('eyeball')">访客端优选榜单</button>
+    <button data-tab="tunnel" onclick="switchTab('tunnel')">回源 40 节点</button>
+    <button data-tab="export" onclick="switchTab('export')">一键客户端接入</button>
+    <button data-tab="settings" onclick="switchTab('settings')">自动调节策略与日志</button>
+  </div>
+
+  <!-- Tab 0: Routes Manager -->
+  <div id="tab-routes">
+    <div class="card" style="margin-bottom:14px">
+      <div class="card-h" style="flex-wrap:wrap">
+        <div>
+          <span class="card-title" id="routeFormTitle">新增 / 手写 Tunnel 路由（Hostname ⇄ Service）</span>
+          <div class="sub">可直接手写任意子域名与目标地址，也可在下方服务发现器中一键填入</div>
+        </div>
+        <button class="sm" onclick="resetRouteForm()">清空表单</button>
+      </div>
+      <input type="hidden" id="routeOrigHost" value="">
+      <div class="form-grid">
+        <div>
+          <label class="sub" style="display:block;margin-bottom:4px">公网子域名（填前缀或完整域名）</label>
+          <div class="input-group">
+            <input id="routeHostInput" type="text" placeholder="例如 app 或 media" oninput="onRouteHostInput()">
+            <span class="input-suffix" id="baseDomainSuffix">.example.com</span>
+          </div>
+          <div id="routeHostHint" class="sub" style="margin-top:4px"></div>
+        </div>
+        <div>
+          <label class="sub" style="display:block;margin-bottom:4px">目标服务地址（支持 http / https / ssh / tcp）</label>
+          <div class="row" style="flex-wrap:nowrap">
+            <input id="routeSvcInput" type="text" placeholder="例如 http://127.0.0.1:8080" style="flex:1;min-width:0" oninput="onRouteSvcInput()">
+            <button class="sm" id="btnProbeSvc" onclick="probeRouteService()">测通</button>
+          </div>
+          <div id="routeProbeResult" class="sub" style="margin-top:4px"></div>
+        </div>
+      </div>
+      <div class="row" style="margin:8px 0 10px">
+        <label class="row" style="gap:6px;cursor:pointer"><input id="routeBindDns" type="checkbox" checked><span class="sub">自动绑定 Cloudflare DNS CNAME</span></label>
+        <label class="row" style="gap:6px;cursor:pointer"><input id="routeNoTls" type="checkbox"><span class="sub">跳过源站 TLS 校验 (noTLSVerify)</span></label>
+      </div>
+      <details style="margin-bottom:12px">
+        <summary>高级选项（覆盖同名 DNS / 自定义 Host 头）</summary>
+        <div class="row" style="margin-top:8px;gap:14px">
+          <label class="row" style="gap:6px;cursor:pointer"><input id="routeOverwriteDns" type="checkbox"><span class="sub">允许覆盖 Cloudflare 已有同名 DNS 记录 (--overwrite-dns)</span></label>
+          <label class="row" style="gap:6px"><span class="sub">httpHostHeader:</span><input id="routeHostHdr" type="text" placeholder="选填，如 internal.local" style="width:180px"></label>
+        </div>
+      </details>
+      <div class="row">
+        <button class="primary" id="btnSaveRoute" onclick="saveRoute()">保存并热生效（含 15s 回滚保护）</button>
+        <span class="sub" id="routeSaveStatus"></span>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px">
+      <div class="card-h" style="flex-wrap:wrap">
+        <div>
+          <span class="card-title">服务器运行服务发现器（点一下自动填入上方表单）</span>
+          <div class="sub" id="discSummary">自动读取宿主机运行中 Docker 容器与监听端口</div>
+        </div>
+        <div class="row">
+          <input id="discSearch" type="text" placeholder="搜索容器名 / 镜像 / 端口..." style="width:200px" oninput="renderDiscovery()">
+          <div class="pills" id="discFilterPills">
+            <button class="active" data-f="recommended" onclick="setDiscFilter('recommended')">推荐服务</button>
+            <button data-f="unexposed" onclick="setDiscFilter('unexposed')">未暴露</button>
+            <button data-f="exposed" onclick="setDiscFilter('exposed')">已暴露</button>
+            <button data-f="all" onclick="setDiscFilter('all')">全部(含敏感)</button>
+          </div>
+          <button class="sm" onclick="loadDiscovery(true)">刷新发现</button>
+        </div>
+      </div>
+      <div class="table-wrap" style="max-height:360px;overflow-y:auto">
+        <table>
+          <thead><tr><th>服务名</th><th>来源 / 镜像</th><th>本地地址</th><th>分级</th><th>暴露状态</th><th>操作</th></tr></thead>
+          <tbody id="discTbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-h">
+        <span class="card-title">当前已生效的 Tunnel 路由（/etc/cloudflared/config.yml）</span>
+        <button class="sm" onclick="loadRoutes(true)">刷新路由</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>公网域名 (Hostname)</th><th>目标服务 (Service)</th><th>参数 / 保护</th><th>操作</th></tr></thead>
+          <tbody id="routesTbody"></tbody>
+        </table>
+      </div>
+      <details style="margin-top:12px">
+        <summary>查看当前 config.yml 原文（只读）</summary>
+        <pre id="rawYmlPre">加载中...</pre>
+      </details>
+    </div>
+  </div>
+
+  <!-- Tab 1: Eyeball -->
+  <div id="tab-eyeball" class="card hidden">
+    <div class="card-h" style="flex-wrap:wrap">
+      <span class="card-title">CloudflareST 实测榜单（均经 <span id="verifyHostLabel">nas.example.com</span> HTTP 200 验活）</span>
+      <div class="row">
+        <input id="customEbIp" type="text" placeholder="手动输入任意 Cloudflare IP" style="width:210px">
+        <button class="sm primary" onclick="lockCustomEyeball()">验活并锁定</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>IP</th><th>机房</th><th>验活</th><th>连接</th><th>TTFB</th><th>下载速度</th><th>丢包</th><th>操作</th></tr></thead>
+        <tbody id="ebTbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Tab 2: Tunnel -->
+  <div id="tab-tunnel" class="card hidden">
+    <div class="card-h" style="flex-wrap:wrap">
+      <span class="card-title">全部 40 个 Cloudflare Tunnel Edge 节点（勾选 1~4 个可手动锁定，失败 15 秒自动回滚）</span>
+      <div class="row">
+        <button class="sm primary" onclick="lockSelectedTunnelEdges()">锁定已勾选节点</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>选</th><th>区域</th><th>栈</th><th>Endpoint</th><th>平均延迟</th><th>最低</th><th>抖动</th><th>丢包</th><th>操作</th></tr></thead>
+        <tbody id="tnTbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Tab 3: Client Export -->
+  <div id="tab-export" class="card hidden">
+    <div class="card-h">
+      <span class="card-title">客户端一键接入（直连优选 IP，避免代理绕路境外节点）</span>
+      <div class="row">
+        <div class="pills" id="expPills">
+          <button class="active" data-f="clash" onclick="loadExport('clash')">Clash / Mihomo</button>
+          <button data-f="surge" onclick="loadExport('surge')">Surge / Shadowrocket</button>
+          <button data-f="hosts" onclick="loadExport('hosts')">Hosts</button>
+        </div>
+        <button class="sm primary" onclick="copyExport()">复制配置</button>
+      </div>
+    </div>
+    <p class="sub" id="dnsTip" style="margin:0 0 8px"></p>
+    <pre id="exportPre">加载中...</pre>
+  </div>
+
+  <!-- Tab 4: Settings & History -->
+  <div id="tab-settings" class="card hidden">
+    <div class="card-h">
+      <span class="card-title">自动调节周期、防抖阈值与外部 DNS 插件</span>
+      <button class="sm primary" onclick="saveSettings()">保存策略</button>
+    </div>
+    <div class="grid2" style="margin-bottom:14px">
+      <div class="row" style="flex-direction:column;align-items:stretch;gap:8px">
+        <label class="sub">访客端自动测速间隔（分钟）<input id="setEbInt" type="number" style="width:100%;margin-top:4px"></label>
+        <label class="sub">回源端自动巡检间隔（分钟）<input id="setTnInt" type="number" style="width:100%;margin-top:4px"></label>
+        <label class="sub">回源自动切换提速门槛（ms，低于不切防抖）<input id="setTnThresh" type="number" step="1" style="width:100%;margin-top:4px"></label>
+        <label class="sub">回源切换冷却期（分钟）<input id="setTnCool" type="number" style="width:100%;margin-top:4px"></label>
+      </div>
+      <div class="row" style="flex-direction:column;align-items:stretch;gap:8px">
+        <label class="sub">回源劣化触发阈值 RTT（ms）<input id="setTnDeg" type="number" step="10" style="width:100%;margin-top:4px"></label>
+        <label class="sub">访客端测速协议栈
+          <select id="setEbIpv" style="width:100%;margin-top:4px"><option value="4">IPv4（推荐，国内节点多）</option><option value="6">IPv6</option></select>
+        </label>
+        <label class="sub">外部 DNS Webhook 同步（预留 SaaS 扩展，可选）
+          <div class="row" style="margin-top:4px">
+            <input id="setSyncEnabled" type="checkbox"> <span class="sub">启用 Webhook</span>
+          </div>
+          <input id="setWebhookUrl" type="text" placeholder="https://your-dns-sync-endpoint/hook" style="width:100%;margin-top:4px">
+        </label>
+      </div>
+    </div>
+    <div class="card-title" style="margin:12px 0 8px">最近切换与回滚审计日志</div>
+    <div id="historyList"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>
