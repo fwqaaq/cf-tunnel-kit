@@ -1,177 +1,242 @@
-# cf-tunnel-kit
+<div align="center">
+  <img src="./assets/logo.svg" alt="cf-tunnel-kit 图标" width="96" height="96" />
+  <h1>Cloudflare Tunnel 双段优选与路由控制台</h1>
+  <p>面向家庭宽带 NAS 与 Linux 主机的内网穿透、双段节点优选、服务自动发现与可视化路由管理套件</p>
+  <p>
+    <img src="https://img.shields.io/badge/Cloudflare-Tunnel-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Tunnel" />
+    <img src="https://img.shields.io/badge/Docker-Compose%20v2-2496ED?logo=docker&logoColor=white" alt="Docker Compose v2" />
+    <img src="https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
+    <img src="https://img.shields.io/badge/CloudflareST-v2.3+-0EA5E9?logo=speedtest&logoColor=white" alt="CloudflareSpeedTest" />
+    <img src="https://img.shields.io/badge/Dependencies-Zero%20External-10B981" alt="Zero External Dependencies" />
+  </p>
+</div>
 
-面向家庭宽带 NAS（Network Attached Storage，网络附属存储）与 Linux 主机的 Cloudflare Tunnel 一体化部署与双段优选工具套件。
+<p align="center">
+  <img src="./assets/console-preview.svg" alt="CF Optimizer 控制台界面预览" width="880" />
+</p>
 
-本项目提供动态 `cloudflared` 编排、双段自动与手动节点优选、Web 可视化路由与服务发现控制台、内置轻量优选 DNS（Domain Name System，域名系统）以及 `cf-opt` CLI（Command-Line Interface，命令行界面）。所有组件均基于 Python 3 标准库与官方静态二进制构建，无需外部构建工具，也不依赖第三方前端 CDN（Content Delivery Network，内容分发网络）。
+## 简介
 
-## 核心能力
+本项目是一套自托管的 Cloudflare Tunnel 运维与双段网络加速套件，专为无公网 IPv4 的家庭宽带 NAS（Network Attached Storage，网络附属存储）和 Linux 服务器设计。通过一套轻量容器编排，即可同时解决内网服务免端口 HTTPS 暴露、国内运营商默认 Anycast 路由绕欧丢包，以及日常频繁手改 `config.yml` 的运维痛点。
 
-- **可视化路由管理**：在 Web 面板中直接管理 `hostname ⇄ service` 映射，支持自动发现宿主机运行中的 Docker 容器与监听端口，也支持自由手写任意本地或内网目标地址。
-- **双段节点与协议优选**：同时优化访客端边缘 IP（集成 `CloudflareSpeedTest` 实测带宽与真实域名 HTTP 200 验活）和回源端 Tunnel Edge（扫描全部 40 个 `region1` 与 `region2` 节点，支持 `auto`、`quic` 和 `http2` 一键切换）。
-- **防抖与自动回滚保护**：自动择优内置提速门槛与冷却期，任何回源节点切换或路由修改都会在 15 s 内校验隧道活跃连接数，失败时自动还原备份配置。
-- **内置轻量优选 DNS 与规则导出**：在 UDP `18053` 端口提供受管域名实时优选解析，并同步导出 Clash / Mihomo、Surge / Shadowrocket 和 `hosts` 配置片段，解决客户端代理绕路境外机房的问题。
-- **SSH over Cloudflare Tunnel 支持**：支持通过 `ssh://127.0.0.1:22` 与本机 `cloudflared access ssh` 配合，在纯 IPv4 环境下使用终端和 VS Code Remote-SSH 访问 NAS。
+服务端完全基于 Python 3 标准库、官方 `cloudflared` 静态二进制与 `CloudflareSpeedTest` 构建，无第三方 Python 框架依赖；Web 控制台采用原生静态资源直接托管，不依赖任何前端构建工具链或外部 CDN（Content Delivery Network，内容分发网络），开箱即用。
 
-## 系统架构
+### 核心特性
+
+- **双段全链路节点与协议优选**：同时优化「访客端 → Cloudflare 边缘」与「NAS 回源端 → Tunnel 边缘」两段路径。访客端通过 `CloudflareSpeedTest` 测速并对真实业务域名执行 `HTTP 200` 验活（自动剔除 `403` 节点）；回源端并发扫描全部 40 个 `region1` 与 `region2` 边缘节点，支持 `auto`、`quic` 和 `http2` 一键切换。
+- **可视化路由管理与本地测通**：在 Web 控制台直接增删改查 `hostname ⇄ service` 映射，保存前可点击「测通」实时校验目标端口的 TCP 延迟与 HTTP 状态码，保存后自动完成 `ingress validate` 语法校验与 Cloudflare DNS（Domain Name System，域名系统）CNAME（Canonical Name，规范名称）绑定。
+- **容器与宿主机服务自动发现**：通过 Docker Engine Unix Socket 与 `/proc/net/tcp*` 自动识别宿主机运行中的全部容器与监听端口，按「推荐服务」、「未暴露」、「已暴露」和「敏感服务」智能分级，支持关键词检索与一键填入表单，同时也允许完全自由手写任意内网地址。
+- **防抖调度与 15 s 自动回滚保护**：自动择优内置提速门槛（默认 `15 ms`）与冷却窗口（默认 `30 min`）防止频繁切换抖动；任何节点切换或路由变更都会在 15 s 内校验隧道高可用连接数（`ha_connections >= 2`），一旦异常立即自动还原备份配置并重启恢复。
+- **内置轻量优选 DNS 与客户端规则导出**：在 UDP `18053` 端口提供受管域名实时优选解析（新增或删除路由后免重启即时热同步），并一键生成 Clash / Mihomo、Surge / Shadowrocket 和 `hosts` 直连优选配置，根治客户端代理绕路欧洲机房导致的高延迟。
+- **核心入口防误删保护**：自动将控制台域名与 SSH（Secure Shell，安全外壳协议）隧道域名标记为「核心保护路由」，修改或删除前强制要求显式二次确认，避免误操作导致远程失联。
+- **终端与 VS Code Remote-SSH 无缝支持**：原生支持 `ssh://` 隧道转发与保活参数配置，在无 IPv6 的纯 IPv4 外部网络下也能流畅使用终端和 VS Code 远程开发。
+
+### 接入与优选模式对比
+
+| 使用场景 | 访客端解析方式 | 回源端策略 | 生效范围与特点 |
+| --- | --- | --- | --- |
+| 家庭局域网全屋设备 | 路由器或 Clash `nameserver-policy` 指向 `<NAS_LAN_IP>:18053` | 自动锁定最优 4 个 Tunnel Edge + `http2` / `quic` | 局域网手机与电脑零配置自动跟随当前最快优选 IP |
+| 外出办公笔记本 / 手机 | 导入面板生成的 Clash / Mihomo 或 Surge `DIRECT` + `hosts` 片段 | 同上 | 彻底绕开代理软件的境外绕路，直连高带宽优选节点 |
+| 未配规则的公网访客 | 走 Cloudflare 默认公网橙云 CNAME 解析兜底 | 同上（回源段提速对所有访客生效） | 无需任何客户端配置即可通过标准 HTTPS 443 访问 |
+| 双域名公网全端优选 | 启用 `dns_sync` Webhook 对接外部 DNS 与辅助域 Cloudflare for SaaS | 同上 | 陌生 4G / 5G 移动网络无需配规则也可直接命中优选 IP |
+
+## 系统架构与安全切换流程
+
+套件由常驻隧道容器 `cloudflared` 与控制容器 `cf-optimizer` 协同运行，容器内显式清空全部代理环境变量，确保测速与回源始终走宽带直连。
 
 ```mermaid
-flowchart TB
-    subgraph HOST["NAS / Linux 宿主机（直连优选，不经过代理）"]
-        subgraph OPT["cf-optimizer 容器（Web :18099 / DNS :18053 / CLI cf-opt）"]
-            ROUTES["路由管理与服务发现\nDocker API + /proc/net/tcp\n自动校验与绑定 DNS"]
-            TSCAN["回源段优选\n40 节点 TCP 7844 扫描\nPrometheus RTT 监控 + 15 s 回滚"]
-            ESCAN["访客段优选\nCloudflareST 测速 + HTTP 200 验活"]
-            DNS["内置轻量 UDP DNS :18053\n热同步 config.yml 受管域名"]
-        end
-
-        CFD["cloudflared 容器\n读取 config.yml 与 edge.env"]
-        APPS["本地 Web / Docker / SSH 服务"]
-    end
-
-    ROUTES --> CFD
-    TSCAN --> CFD
-    ESCAN --> DNS
-    ROUTES --> DNS
-    CFD --> APPS
-    CFD -- "最优 Tunnel Edge + HTTP/2 或 QUIC" --> EDGE["Cloudflare Edge"]
-    CLIENT["浏览器 / 手机 / VS Code"] -- "优选 Eyeball IP 或默认代理" --> EDGE
-    DNS -. "DNS / Clash / Surge / Hosts" .-> CLIENT
+flowchart TD
+    C["浏览器 / 手机 / VS Code 客户端"] -->|"1. 直连优选 Eyeball IP (HTTPS :443)"| E["Cloudflare 边缘节点"]
+    D["内置轻量优选 DNS (:18053) & 规则导出"] -.->|"下发实时最优 IP"| C
+    E -->|"2. 经最优 Tunnel Edge 转发 (HTTP/2 或 QUIC)"| T["cloudflared 容器 (读取 config.yml & edge.env)"]
+    O["cf-optimizer 控制台 (:18099) & CLI (cf-opt)"] -->|"3. 服务发现 / 语法预检 / 自动绑 DNS"| T
+    O -->|"4. 扫描 40 个回源节点 & CloudflareST 200 验活"| D
+    T -->|"5. 按 Hostname 分发"| S["NAS 本地服务 (Web 面板 / Docker 容器 / SSH :22)"]
 ```
 
-## 目录结构
+当管理员在 Web 面板或通过 CLI（Command-Line Interface，命令行界面）修改路由与边缘节点时，系统按以下 4 步闭环保障零失联：
 
-```text
-cf-tunnel-kit/
-├── docker-compose.yml              # 全参数化双容器编排
-├── .deploy.env.example             # 远端部署与环境参数模板
-├── docker/
-│   ├── cloudflared.Dockerfile      # 官方 cloudflared 静态镜像
-│   ├── optimizer.Dockerfile        # Python 3.11 + curl + CloudflareST 镜像
-│   └── entrypoint-cloudflared.sh   # 读取 edge.env 动态拼装隧道参数
-├── config/
-│   ├── config.yml.example          # Tunnel Ingress 路由模板
-│   └── edge.env.example            # 回源节点与协议参数模板
-├── optimizer/
-│   ├── auth.env.example            # Web 面板密码与 API Token 模板
-│   ├── app/                        # 零依赖 Python 后端引擎与 REST API
-│   ├── web/                        # 独立静态前端（index.html、styles.css、app.js）
-│   └── tests/                      # 单元测试套件
-├── cli/
-│   └── cf-opt                      # 命令行管理工具
-├── scripts/
-│   ├── fetch-binaries.sh           # 下载官方最新 cloudflared 与 CloudflareST
-│   ├── init-tunnel.sh              # 新机首次引导初始化脚本
-│   └── deploy-nas.sh               # 本地测试并增量同步部署至远端 NAS
-└── .agents/skills/cf-tunnel-nas/   # AI 代理运维与排障 Skill
-```
+1. **前置语法与凭据校验**：先在临时文件渲染新配置，调用官方 `cloudflared tunnel ingress validate` 校验语法；若新增路由且勾选自动绑定 DNS，则调用 `cloudflared tunnel route dns` 创建 CNAME 记录（默认关闭覆盖开关，防止误改线上已有解析）。
+2. **备份与原子替换**：将当前健康配置备份为 `.bak`，通过同文件系统临时文件加 `os.replace` 原子更新 `config.yml` 或 `edge.env`。
+3. **平滑重载与指标探活**：通过 Docker Unix Socket 重启 `cloudflared`，在 15 s 窗口内轮询 Prometheus 指标端点 `127.0.0.1:20241/metrics` 检查活跃连接数与响应状态。
+4. **异常秒级自动回滚**：若 15 s 内活跃连接不足 2 条或探活失败，系统立即自动还原 `.bak` 备份文件并二次重启恢复，同时将回滚原因写入审计日志。
 
-## 快速上手
+## 快速开始
 
 ### 前置条件
 
-1. 拥有一个已将权威 DNS 托管在 Cloudflare 的域名（下文以 `example.com` 占位）。
-2. 目标 Linux 主机或 NAS 已安装 Docker 与 Docker Compose v2，且操作用户已加入 `docker` 用户组（无需 `sudo`）。
-3. 若从开发机远端同步部署，需具备到目标主机的 SSH 免密连接。
+在开始部署前，请确认具备以下环境条件：
 
-### 在新主机首次部署
+- 一个已将权威 NS（Name Server，域名服务器）托管在 Cloudflare 的域名（下文统一以 `example.com` 占位）
+- 已安装 Docker 与 Docker Compose v2 的 Linux 主机或 NAS（支持 `x86_64` 与 `arm64` 架构）
+- 当前操作用户已加入 `docker` 用户组（可通过 `id` 命令确认，全程无需 `sudo` 权限）
 
-在目标主机克隆仓库后，按顺序执行以下 4 步即可上线：
+### 新主机首次部署
+
+**（1）克隆仓库并配置环境变量**
 
 ```bash
 git clone <your-repo-url> cf-tunnel-kit
 cd cf-tunnel-kit
-
-# 1. 准备环境变量文件，修改域名、UID/GID 与内网 IP
 cp .deploy.env.example .env
-vim .env
+```
 
-# 2. 下载官方最新 cloudflared 与 CloudflareST 二进制（支持 amd64 与 arm64）
+编辑 `.env`，按实际环境修改用户 UID / GID、主域名与宿主机局域网 IP：
+
+```ini
+CF_OPT_UID=1000
+CF_OPT_GID=1000
+CF_OPT_DOCKER_GID=994
+CF_OPT_BASE_DOMAIN=example.com
+CF_OPT_TUNNEL_NAME=nas-tunnel
+CF_OPT_VERIFY_HOST=nas.example.com
+CF_OPT_LAN_IP=192.168.1.100
+```
+
+**（2）拉取官方静态二进制文件**
+
+脚本会自动识别 `amd64` 或 `arm64` 架构，直连 GitHub Releases 下载最新官方 `cloudflared` 与 `CloudflareSpeedTest` 二进制（避免家庭宽带拉取 Docker Hub 多层镜像卡顿超时）：
+
+```bash
 ./scripts/fetch-binaries.sh
+```
 
-# 3. 执行首次初始化（生成随机强密码、浏览器授权登录、创建隧道并启动服务）
+**（3）执行一键初始化与浏览器授权**
+
+```bash
 ./scripts/init-tunnel.sh
 ```
 
-初始化过程中会输出一条 Cloudflare 官方授权链接。在浏览器打开该链接并选择目标域名确认后，脚本会自动完成隧道创建、DNS CNAME（Canonical Name，规范名称）绑定、语法校验与容器启动。
+脚本会自动构建本地镜像、生成 `chmod 600` 的随机强密码文件 `optimizer/state/auth.env`，并在终端打印一条 Cloudflare 授权链接。在浏览器打开该链接并选择 `example.com` 授权后，脚本会自动创建隧道、绑定初始域名（`nas`、`cf-opt`、`ssh`）并启动双容器。
 
-### 从本机增量同步更新至 NAS
+**（4）验证服务健康状态**
 
-在开发机复制 `.deploy.env.example` 为 `.deploy.env`（已纳入 `.gitignore`，不会入库）并填写真实部署目标后，运行发布脚本：
+```bash
+curl -sS http://127.0.0.1:18099/healthz
+cf-opt status
+```
+
+正常情况下健康检查接口返回 `{"ok": true}`，随后即可通过 `https://cf-opt.example.com` 或 `http://192.168.1.100:18099` 登录控制台。
+
+### 开发机增量同步发布
+
+若在本地电脑维护代码或前端样式并发布到远端 NAS，复制 `.deploy.env.example` 为 `.deploy.env`（已被 `.gitignore` 排除，不会提交入库），填入 SSH 目标后直接执行：
 
 ```bash
 cp .deploy.env.example .deploy.env
-vim .deploy.env
 ./scripts/deploy-nas.sh
 ```
 
-该脚本会先在本地执行全量单元测试，再增量同步源码与编排文件（自动跳过目标机上的证书、凭据、运行态和二进制目录），并在远端容器内复跑单元测试后平滑重启服务。
+发布脚本会先在本地运行全量单元测试，通过后仅增量同步代码与编排文件（严格跳过远端的 `config/` 证书路由、`optimizer/state/` 密码状态以及二进制目录），在远端容器内复跑单元测试后平滑更新容器。
 
-## Web 面板与 CLI 使用指南
+### 环境变量与机密配置
 
-### Web 控制面板
+| 变量名 | 存储位置 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `CF_OPT_BASE_DOMAIN` | `.env` / `.deploy.env` | 是 | 托管在 Cloudflare 的根域名（如 `example.com`） |
+| `CF_OPT_TUNNEL_NAME` | `.env` / `.deploy.env` | 是 | Cloudflare Tunnel 名称（如 `nas-tunnel`），用于自动绑定 DNS |
+| `CF_OPT_VERIFY_HOST` | `.env` / `.deploy.env` | 是 | 访客端优选 IP 验活时请求的目标域名（须返回 `HTTP 200`） |
+| `CF_OPT_LAN_IP` | `.env` / `.deploy.env` | 是 | NAS 局域网 IPv4 地址，用于生成客户端规则与内置 DNS 指引 |
+| `CF_OPT_UID` / `CF_OPT_GID` | `.env` / `.deploy.env` | 是 | 运行 `cloudflared` 的宿主机用户 UID 与 GID |
+| `CF_OPT_DOCKER_GID` | `.env` / `.deploy.env` | 是 | 宿主机 `docker` 用户组 GID，供 `cf-optimizer` 访问 `/var/run/docker.sock` |
+| `CF_OPT_PROTECTED_HOSTS` | `.env` / `.deploy.env` | 否 | 逗号分隔的核心保护域名列表，默认保护 `cf-opt` 与 `ssh` 子域名 |
+| `CF_OPT_PORT` / `CF_OPT_DNS_PORT` | `.env` / `.deploy.env` | 否 | Web 控制台端口（默认 `18099`）与内置 UDP DNS 端口（默认 `18053`） |
+| `CF_OPT_PASSWORD` | `optimizer/state/auth.env` | 是 | Web 控制台登录密码，由初始化脚本自动生成高熵随机字符串 |
+| `CF_OPT_TOKEN` | `optimizer/state/auth.env` | 是 | CLI 与自动化调用 `/api/*` 使用的 Bearer Token |
+| `CF_OPT_COOKIE_SECRET` | `optimizer/state/auth.env` | 是 | Web 登录态 `HttpOnly` Cookie 的 HMAC-SHA256 签名密钥 |
 
-部署完成后，可通过公网 `https://cf-opt.example.com` 或局域网 `http://192.168.1.100:18099` 打开面板，使用 `optimizer/state/auth.env` 中生成的 `CF_OPT_PASSWORD` 登录。
+## Web 控制台与 CLI 使用指南
 
-面板包含 5 个核心功能页：
+### 可视化路由与服务发现
 
-1. **域名路由配置**：顶部支持直接手写子域名与目标地址（`http://`、`https://`、`ssh://`、`tcp://`）并点击“测通”校验本地端口；中部内置服务发现器，支持按关键词搜索及“推荐服务、未暴露、已暴露、全部”筛选并一键填入表单；底部展示已生效路由与 `config.yml` 只读原文。
-2. **访客端优选榜单**：展示 `CloudflareST` 测速并经目标域名 `HTTP 200` 验活后的节点榜单（含机房代码、TTFB 和下载速度 MB/s），支持一键手动锁定或恢复自动择优。
-3. **回源 40 节点**：展示 `region1` 与 `region2` 全部 40 个 IPv4/IPv6 Tunnel Edge 节点的延迟、抖动与丢包率，支持勾选 1~4 个节点手动锁定，以及一键切换 `auto`、`quic` 和 `http2` 协议。
-4. **一键客户端接入**：实时导出包含全部受管域名的 Clash / Mihomo、Surge / Shadowrocket 和 `hosts` 配置。
-5. **自动调节策略与日志**：调整定时测速周期、防抖提速门槛、冷却期、劣化 RTT 阈值、外部 DNS Webhook 同步配置，以及查看完整切换与回滚审计记录。
+登录控制台后，默认进入「域名路由配置」标签页：
 
-### CLI 常用命令
+1. **从服务发现一键填入**：在中部「服务器运行服务发现器」中可按「推荐服务」、「未暴露」、「已暴露」或「全部（含敏感）」筛选，也可输入容器名或端口号搜索，点击右侧「填入表单」即可自动带出建议子域名前缀与目标地址。
+2. **自由手写任意服务**：若目标服务不在推荐列表中（或位于局域网其他设备如 `http://192.168.1.50:8080`），可直接在顶部表单填写子域名前缀与目标地址（支持 `http://`、`https://`、`ssh://`、`tcp://` 和 `rdp://`）。
+3. **保存前测通与高级参数**：点击「测通」可即时探测本地 TCP 连通性与 HTTP 状态码；对自签名 HTTPS 源站（如端口 `5667`、`9443`）勾选 `noTLSVerify`，确认无误后点击「保存并热生效」。
 
-部署脚本会自动将 `cli/cf-opt` 软链至 `~/.local/bin/cf-opt`：
+### 双段优选与协议切换
 
-```bash
-# 查看两段优选状态与实时活跃连接
-cf-opt status
+- **访客端优选榜单**：点击「立即测速 (CloudflareST)」即可在约 35 s 内扫完 Cloudflare IP 段并完成真实域名 `HTTP 200` 验活，展示命中机房、TTFB（Time to First Byte，首字节时间）与实测下载带宽（MB/s）。可点击任意行的「启用并锁定」固定节点，或点击「恢复自动择优」。
+- **回源 40 节点与协议胶囊**：在顶部右侧卡片可直接点击 `auto`、`quic`、`http2` 切换回源传输协议；在国内家庭宽带晚高峰对 UDP `7844` 限速时，切换至 `http2` 通常能显著提升连接稳定性。
 
-# 立即执行测速（可选 all、eyeball 或 tunnel）
-cf-opt scan all
+### CLI 命令行速查
 
-# 手动锁定访客端优选 IP，或恢复自动择优
-cf-opt use-eyeball 104.17.145.203
-cf-opt use-eyeball auto
+`cli/cf-opt` 已软链至 `~/.local/bin/cf-opt`，与 Web 面板共享同一套后端接口与回滚保护机制：
 
-# 切换回源协议或手动锁定 Tunnel Edge 节点
-cf-opt use-tunnel auto --protocol http2 --ip-version auto
-cf-opt use-tunnel 198.41.200.33:7844,198.41.192.167:7844 --protocol http2
+| 命令 | 功能说明 |
+| --- | --- |
+| `cf-opt status` | 查看访客端与回源端当前生效节点、机房、传输协议及实时 RTT（Round-Trip Time，往返时延） |
+| `cf-opt scan [all\|eyeball\|tunnel]` | 立即同步执行全链路、访客端或回源端测速并输出结果榜单 |
+| `cf-opt use-eyeball <IP\|auto>` | 手动验活并锁定指定访客端优选 IP，或恢复自动择优模式 |
+| `cf-opt use-tunnel <EDGES\|auto\|cf-default>` | 锁定回源 Edge 节点或模式，支持追加 `--protocol http2\|quic\|auto` 与 `--ip-version 4\|6\|auto` |
+| `cf-opt routes list` | 列出当前 `config.yml` 中所有生效路由及核心保护标记 |
+| `cf-opt routes discover [--all]` | 扫描宿主机运行中 Docker 容器与监听端口（加 `--all` 显示含敏感在内的全部端口） |
+| `cf-opt routes set <host> <service>` | 新增或修改路由（支持 `--no-dns`、`--overwrite-dns`、`--no-tls-verify`、`--host-header`） |
+| `cf-opt routes delete <hostname>` | 删除指定路由并安全重载 `cloudflared`（修改或删除核心保护路由需加 `--yes`） |
+| `cf-opt export [clash\|surge\|hosts]` | 在终端输出包含当前全部受管域名的客户端接入配置片段 |
 
-# 域名路由与服务发现管理
-cf-opt routes list
-cf-opt routes discover
-cf-opt routes set app http://127.0.0.1:8080
-cf-opt routes delete app.example.com
+## API 参考
 
-# 导出客户端直连与优选规则
-cf-opt export clash
-```
+### 公开探活与静态资源
 
-## 客户端提速接入
+以下端点无需携带认证凭据即可访问：
 
-客户端开启代理工具时，访问 `*.example.com` 可能被代理转发至欧洲或远端节点，导致首字节延迟升高。建议将受管域名加入代理客户端的直连规则，并配合 NAS 内置优选 DNS（UDP `18053`）或静态 `hosts` 生效：
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /healthz` | 容器健康探活，返回 `{"ok": true}` |
+| `GET /` · `/styles.css` · `/app.js` | 托管 Web 控制台单页应用静态资源 |
+| `GET /api/auth/check` | 检查当前浏览器 Cookie 或请求头是否已通过认证，并返回 `base_domain` |
+| `POST /api/login` · `POST /api/logout` | 校验管理密码并签发或清除 `HttpOnly` 签名会话 Cookie |
+
+### 优选控制与路由管理 API
+
+所有受保护接口均需携带 `Authorization: Bearer <CF_OPT_TOKEN>` 请求头或已登录的会话 Cookie，未授权请求统一返回 `401`：
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/status` | 查询双段当前生效节点、Prometheus 实时连接指标、调度策略与最近审计日志 |
+| `POST /api/scan` | 触发测速任务，支持同步等待（`sync: true`）或后台异步执行（返回 `202`） |
+| `POST /api/eyeball/select` | 切换访客端模式（`auto` 或 `manual`）并验活指定 IP |
+| `POST /api/tunnel/select` | 切换回源端模式（`auto`、`manual`、`cf-default`）、协议与 IP 栈，内置 15 s 自动回滚 |
+| `GET /api/routes` | 读取当前 `config.yml` 路由数组、保护状态与 YAML 原文 |
+| `GET /api/services/discover` | 实时扫描并返回分级后的 Docker 容器与宿主机监听服务列表 |
+| `POST /api/routes/probe` | 探测目标 `service` 地址的本地 TCP 延迟与 HTTP 状态码 |
+| `POST /api/routes/upsert` · `POST /api/routes/delete` | 新增、编辑或删除单条 Tunnel 路由，自动热同步至内置 DNS 与导出列表 |
+| `GET /api/export/:format` | 导出 `clash`、`surge` 或 `hosts` 纯文本客户端配置 |
+| `POST /api/settings` | 更新自动测速周期、防抖阈值、冷却期及外部 DNS Webhook 同步配置 |
+
+## 多端接入指南
+
+### Clash / Mihomo 与 Surge 直连优选配置
+
+客户端开启代理工具时，若未配置分流规则，访问受管域名往往会被转发至远端代理节点，形成二次绕路。可在控制台「一键客户端接入」页直接复制最新配置加入客户端：
 
 ```yaml
+# 1. 置顶加入直连规则，避免受管域名经过境外代理节点绕路
 rules:
   - DOMAIN,nas.example.com,DIRECT
   - DOMAIN,cf-opt.example.com,DIRECT
   - DOMAIN,ssh.example.com,DIRECT
 
-# 局域网推荐：自动跟随 NAS 优选节点变化
+# 2A. 局域网推荐：指向 NAS 内置优选 DNS，自动跟随节点切换且无需手改 IP
 dns:
   nameserver-policy:
     'nas.example.com': '192.168.1.100:18053'
     'cf-opt.example.com': '192.168.1.100:18053'
     'ssh.example.com': '192.168.1.100:18053'
+
+# 2B. 外网移动办公备选：直接静态绑定当前优选 IP
+# hosts:
+#   'nas.example.com': '104.17.145.203'
+#   'cf-opt.example.com': '104.17.145.203'
+#   'ssh.example.com': '104.17.145.203'
 ```
 
-## 通过 Cloudflare Tunnel 使用终端与 VS Code Remote-SSH
+### 终端与 VS Code Remote-SSH 接入
 
-1. 在 Web 面板或 `config.yml` 中配置 `ssh.example.com -> ssh://127.0.0.1:22`。
-2. 在本机安装 `cloudflared`（macOS 可执行 `brew install cloudflared`）。
-3. 在本机 `~/.ssh/config` 中添加如下配置：
+1. 确认已在路由列表配置 `ssh.example.com -> ssh://127.0.0.1:22`。
+2. 在客户端电脑安装 `cloudflared`（macOS 可执行 `brew install cloudflared`），并在 `~/.ssh/config` 中添加主机条目：
 
 ```sshconfig
 Host nas-cf
@@ -184,35 +249,93 @@ Host nas-cf
   ServerAliveCountMax 3
 ```
 
-配置完成后，终端直接运行 `ssh nas-cf` 即可登录；在 VS Code 中安装 **Remote - SSH** 扩展并连接 `nas-cf` 即可远程开发。建议在 Cloudflare Zero Trust 控制台中为 `ssh.example.com` 开启免费邮箱 OTP（One-Time Password，一次性密码）访问策略以增强安全性。
+3. 终端执行 `ssh nas-cf` 即可免密登录；在 VS Code 中安装官方 **Remote - SSH** 扩展并连接 `nas-cf` 即可打开远程工作区（`ServerAliveInterval 30` 可防止 Cloudflare WebSocket 空闲超时断连）。建议同时在 Cloudflare Zero Trust 控制台中为 `ssh.example.com` 添加免费邮箱 OTP（One-Time Password，一次性密码）访问策略。
+
+## 项目结构与模块职责
+
+### 目录结构
+
+```text
+cf-tunnel-kit/
+├── assets/
+│   ├── logo.svg                    # Apple 圆角玻璃质感项目图标
+│   └── console-preview.svg         # Web 控制台高清矢量界面预览图
+├── cli/
+│   └── cf-opt                      # 宿主机命令行工具（支持状态、测速、路由与规则导出）
+├── config/
+│   ├── config.yml.example          # Cloudflare Tunnel Ingress 路由模板
+│   └── edge.env.example            # 回源节点与传输协议动态参数模板
+├── docker/
+│   ├── cloudflared.Dockerfile      # 基于官方静态二进制与 debian:12 的隧道镜像
+│   ├── optimizer.Dockerfile        # 集成 Python 3.11、curl 与 CloudflareST 的控制镜像
+│   └── entrypoint-cloudflared.sh   # 读取 edge.env 动态注入 --edge 与 --protocol 的启动脚本
+├── optimizer/
+│   ├── auth.env.example            # 管理密码、Bearer Token 与签名密钥模板
+│   ├── app/                        # 零外部依赖 Python 后端核心模块
+│   ├── web/                        # 独立静态前端（index.html、styles.css、app.js）
+│   └── tests/
+│       └── test_optimizer.py       # 全链路单元测试套件
+├── scripts/
+│   ├── fetch-binaries.sh           # 自动识别架构并下载最新 cloudflared 与 CloudflareST
+│   ├── init-tunnel.sh              # 新主机首次部署引导与自动授权建隧道脚本
+│   └── deploy-nas.sh               # 本地单测校验与远端 NAS 无损增量发布脚本
+├── .agents/skills/cf-tunnel-nas/   # AI 代理自动化部署与排障 Skill
+├── .deploy.env.example             # 远端发布配置模板
+└── docker-compose.yml              # 全参数化双容器编排文件
+```
+
+### 核心模块职责
+
+| 模块路径 | 职责说明 |
+| --- | --- |
+| `optimizer/app/main.py` | 应用主入口，负责装配状态存储、内置 UDP DNS、后台双调度线程与 HTTP 服务器，并处理信号优雅退出 |
+| `optimizer/app/config.py` | 环境变量解析、线程安全原子 JSON 持久化（`StateStore`）及常量时间比对会话认证（`AuthManager`） |
+| `optimizer/app/engine.py` | 核心协调器，串联双段定时测速、手动锁定、动态受管域名聚合与多格式客户端规则生成 |
+| `optimizer/app/tunnel_scanner.py` | 并发探测 `region1` 与 `region2` 共 40 个回源节点延迟丢包、解析 Prometheus 指标并执行防抖切换判定 |
+| `optimizer/app/tunnel_mgr.py` | 白名单校验生成 `edge.env`，执行容器平滑重启及 15 s 指标与公网探活失败自动回滚 |
+| `optimizer/app/eyeball_scanner.py` | 调用 `CloudflareSpeedTest` 扫描全网 IP 段，并发对目标域名做真实 `HTTP 200` 与机房代码验活 |
+| `optimizer/app/routes_mgr.py` | 无依赖解析与渲染 `config.yml`、本地端口测通、调用 `ingress validate` 与 `route dns` 及路由级回滚保护 |
+| `optimizer/app/service_discovery.py` | 读取 Docker `/containers/json` 与 `/proc/net/tcp*` 自动发现本地服务、智能风险分级并关联已暴露域名 |
+| `optimizer/app/dns_server.py` | 基于标准库实现的 RFC 1035 轻量 UDP DNS 服务器，支持受管域名动态热同步与非受管域名上游转发 |
+| `optimizer/app/dns_sync.py` | 可插拔外部 DNS Webhook 回调模块，预留双域名 Cloudflare for SaaS 自动化对接能力 |
+| `optimizer/app/docker_api.py` | 基于 Unix Domain Socket 的零依赖 Docker Engine HTTP 客户端，支持容器查询与重启 |
+| `optimizer/app/web.py` | 多线程 HTTP 服务端，统一托管前端静态资源与全部受鉴权保护的 `/api/*` 接口 |
+
+## 本地开发与测试
+
+项目自带不依赖外部网络和线上 Cloudflare 账号的完整单元测试套件 [optimizer/tests/test_optimizer.py](optimizer/tests/test_optimizer.py)，覆盖参数防注入、Prometheus 解析、防抖与冷却状态机、隧道与路由双自动回滚、服务发现分类、DNS 报文字节级编解码、会话鉴权以及静态资源 MIME（Multipurpose Internet Mail Extensions，多用途互联网邮件扩展类型）托管。
+
+```bash
+# Python 字节码语法静态检查
+python3 -m py_compile optimizer/app/*.py optimizer/tests/*.py cli/cf-opt
+
+# 运行全部单元测试
+python3 -m unittest discover -s optimizer/tests -v
+
+# Shell 脚本语法静态检查
+sh -n docker/entrypoint-cloudflared.sh
+bash -n scripts/fetch-binaries.sh scripts/init-tunnel.sh scripts/deploy-nas.sh
+```
 
 ## 常见问题
 
-### 单域名能否把优选 IP 直接写入 Cloudflare 公网 DNS？
+### 单域名能否直接将优选 IP 写入 Cloudflare 公网权威 DNS
 
-不能。Cloudflare 禁止同区 DNS 记录直接指向 Cloudflare 边缘 IP（触发 Error 1000），也不支持在同一域名内同时做子域 NS 委派与 Cloudflare for SaaS（触发 Error 1034 / 1406）。单域名场景下可通过本项目内置 DNS（`18053`）与客户端规则实现优选；若需陌生外网设备零配置生效，需准备第二个托管在 Cloudflare 的辅助域名作为 SaaS 回退源，并在外部 DNS 接入本项目的 `dns_sync` Webhook 接口。
+不能。Cloudflare 禁止在同区 DNS 中把记录直接指向 Cloudflare 边缘 IP（会触发 `Error 1000`），也不允许在同一域名内同时配置子域 NS 委派与 Cloudflare for SaaS 自定义主机名（会触发 `Error 1034` 或 `Error 1406`）。单域名场景下请配合本项目内置优选 DNS（`:18053`）与客户端规则使用；若希望陌生外网移动设备零配置命中优选 IP，需准备第二个托管在 Cloudflare 的辅助域名作为 SaaS 回退源，并通过面板中的 Webhook 接口同步至外部 DNS 服务商。
 
-### 国内家庭宽带下 QUIC 与 HTTP/2 如何选择？
+### 飞牛 fnOS 连接 VS Code Remote-SSH 报端口转发被禁止如何解决
 
-部分家庭宽带运营商在晚高峰会对 UDP `7844` 端口的 QUIC 流量限速或丢包，表现为隧道连接掉线或网页 TTFB 明显飙升。可在 Web 面板或通过 `cf-opt use-tunnel auto --protocol http2` 切换为基于 TCP `7844` 的 HTTP/2 协议。
-
-### 飞牛 fnOS 使用 VS Code Remote-SSH 提示 TCP 端口转发被禁止如何处理？
-
-飞牛 fnOS 自带的 `/etc/ssh/sshd_config.d/trim_sshd.conf` 默认写入了 `AllowTcpForwarding no`，按 OpenSSH 首条匹配生效规则会覆盖主配置文件。在 NAS 上创建按字母序排在更前面的配置文件并重启 `ssh` 即可解决：
+飞牛 fnOS 默认在 `/etc/ssh/sshd_config.d/trim_sshd.conf` 中写入了 `AllowTcpForwarding no`，由于主配置文件头部先加载 `sshd_config.d/*.conf`，按 OpenSSH 首条匹配生效原则会覆盖后续配置。在 NAS 终端创建按字母序优先加载的配置文件并重启 `ssh` 服务即可永久生效（不会断开当前终端连接）：
 
 ```bash
 echo "AllowTcpForwarding yes" | sudo tee /etc/ssh/sshd_config.d/00-allow-vscode.conf
 sudo sshd -t && sudo systemctl restart ssh
 ```
 
-### Cloudflare Tunnel 能否通过“域名加任意端口”访问服务？
+### 国内家庭宽带环境下回源协议选 QUIC 还是 HTTP/2
 
-不能。Cloudflare 边缘仅监听固定 HTTP/HTTPS 端口，且 Tunnel 路由按主机名与路径匹配。对于集成在同一主端口下的子路径应用（如飞牛内置影视 `/v`），直接访问 `https://nas.example.com` 即可使用；对于独立监听端口的服务，请分别分配一级子域名（`*.example.com`，避免使用多级子域名以兼容免费 Universal SSL 证书）。
+默认 `auto` 会优先尝试基于 UDP `7844` 的 QUIC（Quick UDP Internet Connections，快速用户数据报协议互联网连接）。部分家庭宽带在晚高峰会对跨境 UDP 流量施加严格限速或丢包，表现为活跃连接跌落至 `4/4` 以下或网页首字节时间大幅波动。此时在控制台顶部右侧卡片一键切换为基于 TCP `7844` 的 `http2`，即可获得更稳定的吞吐表现。
 
-## 本地开发与测试
+### 能否通过同一域名加不同端口号访问多个 NAS 内置服务
 
-项目使用 Python 3 标准库内置的 `unittest` 框架，不依赖线上 Cloudflare 账号即可运行完整单元测试：
-
-```bash
-python3 -m unittest discover -s optimizer/tests -v
-```
+不能。Cloudflare 边缘仅监听固定的标准 HTTP / HTTPS 端口，且 Tunnel 路由按主机名与路径匹配而非客户端目标端口。对于共用同一主 Web 端口并通过子路径区分的内置应用（例如飞牛影视 `/v`），直接访问 `https://nas.example.com` 即可完整使用；对于监听独立端口的容器服务，请在控制台为其分别绑定单级子域名（`*.example.com`，避免使用多级子域名以兼容免费 Universal SSL 证书）。

@@ -47,6 +47,7 @@ COPYFILE_DISABLE=1 tar -C "$ROOT_DIR" \
   -cf - \
   docker-compose.yml \
   README.md \
+  assets \
   .gitignore \
   .deploy.env.example \
   docker \
