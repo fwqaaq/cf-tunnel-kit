@@ -3,13 +3,16 @@ import os
 import re
 import socket
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
+import config
 from docker_api import DockerClient
 from eyeball_scanner import clean_direct_env
+from runtime_ctrl import DockerController
 from tunnel_scanner import read_cloudflared_metrics
 
 ALLOWED_SCHEMES = {"http", "https", "ssh", "tcp", "rdp"}
@@ -247,10 +250,10 @@ def probe_service(service_url: str, timeout: float = 2.5) -> Dict[str, Any]:
     http_code = None
     if scheme in ("http", "https"):
         cmd = [
-            "curl",
+            config.CURL_BIN,
             "-sS",
             "-o",
-            "/dev/null",
+            os.devnull,
             "-w",
             "%{http_code}",
             "--max-time",
@@ -344,7 +347,8 @@ class RoutesManager:
         container_name: str = "cloudflared",
         metrics_url: str = "http://127.0.0.1:20241/metrics",
         protected_hosts: Optional[Set[str]] = None,
-        docker_client: Optional[DockerClient] = None,
+        docker_client: Optional[Any] = None,
+        controller: Optional[Any] = None,
         metrics_reader: Optional[Callable[[str], Dict[str, Any]]] = None,
         validator: Optional[Callable[[str, Path], Tuple[bool, str]]] = None,
         dns_router: Optional[Callable[[str, Path, str, str, bool], Tuple[bool, str]]] = None,
@@ -366,7 +370,7 @@ class RoutesManager:
                 else {f"cf-opt.{self.base_domain}", f"ssh.{self.base_domain}"}
             )
         }
-        self.docker = docker_client or DockerClient()
+        self.docker = controller or docker_client or DockerController(container_name=container_name)
         self.read_metrics = metrics_reader or read_cloudflared_metrics
         self.validate_yml = validator or _default_validate_yml
         self.route_dns = dns_router or _default_route_dns
@@ -456,7 +460,7 @@ class RoutesManager:
         parsed["routes"] = routes
         candidate_yml = render_config_yml(parsed)
 
-        tmp_val = Path(f"/tmp/config.yml.validate.{os.getpid()}")
+        tmp_val = Path(tempfile.gettempdir()) / f"config.yml.validate.{os.getpid()}"
         try:
             tmp_val.write_text(candidate_yml, encoding="utf-8")
             val_ok, val_msg = self.validate_yml(self.cloudflared_bin, tmp_val)
@@ -523,7 +527,7 @@ class RoutesManager:
         parsed["routes"] = new_routes
         candidate_yml = render_config_yml(parsed)
 
-        tmp_val = Path(f"/tmp/config.yml.validate.{os.getpid()}")
+        tmp_val = Path(tempfile.gettempdir()) / f"config.yml.validate.{os.getpid()}"
         try:
             tmp_val.write_text(candidate_yml, encoding="utf-8")
             val_ok, val_msg = self.validate_yml(self.cloudflared_bin, tmp_val)

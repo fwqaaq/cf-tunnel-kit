@@ -6,7 +6,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import config
 from docker_api import DockerClient
+from runtime_ctrl import DockerController
 from tunnel_scanner import read_cloudflared_metrics
 
 VALID_PROTOCOLS = {"auto", "quic", "http2"}
@@ -85,11 +87,11 @@ def _probe_public_http(host: str, eyeball_ip: str = "") -> Tuple[bool, int]:
         is_v6 = ":" in ip
         resolve_val = f"{host}:443:[{ip}]" if is_v6 else f"{host}:443:{ip}"
         cmd = [
-            "curl",
+            config.CURL_BIN,
             "-6" if is_v6 else "-4",
             "-sS",
             "-o",
-            "/dev/null",
+            os.devnull,
             "-w",
             "%{http_code}",
             "--max-time",
@@ -115,7 +117,8 @@ class TunnelManager:
         container_name: str = "cloudflared",
         metrics_url: str = "http://127.0.0.1:20241/metrics",
         verify_host: str = "nas.example.com",
-        docker_client: Optional[DockerClient] = None,
+        docker_client: Optional[Any] = None,
+        controller: Optional[Any] = None,
         metrics_reader: Optional[Callable[[str], Dict[str, Any]]] = None,
         http_prober: Optional[Callable[[str, str], Tuple[bool, int]]] = None,
     ):
@@ -125,7 +128,7 @@ class TunnelManager:
         self.container_name = container_name
         self.metrics_url = metrics_url
         self.verify_host = verify_host
-        self.docker = docker_client or DockerClient()
+        self.docker = controller or docker_client or DockerController(container_name=container_name)
         self.read_metrics = metrics_reader or read_cloudflared_metrics
         self.probe_http = http_prober or _probe_public_http
 

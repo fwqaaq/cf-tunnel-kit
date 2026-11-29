@@ -13,6 +13,10 @@ fi
 
 set -- tunnel --no-autoupdate --config /etc/cloudflared/config.yml
 
+if [ -n "${CF_METRICS_ADDR:-}" ]; then
+  set -- "$@" --metrics "$CF_METRICS_ADDR"
+fi
+
 if [ -n "${CF_PROTOCOL:-}" ] && [ "$CF_PROTOCOL" != "auto" ]; then
   set -- "$@" --protocol "$CF_PROTOCOL"
 fi

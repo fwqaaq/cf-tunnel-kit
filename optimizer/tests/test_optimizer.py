@@ -22,10 +22,24 @@ from routes_mgr import (
     render_config_yml,
     validate_service_url,
 )
-from service_discovery import discover_services, parse_proc_net_tcp
+from runtime_ctrl import NativeProcessController, build_cloudflared_args
+from service_discovery import (
+    discover_services,
+    parse_lsof_output,
+    parse_netstat_output,
+    parse_proc_net_tcp,
+    parse_tasklist_csv,
+)
 from tunnel_mgr import TunnelManager, render_edge_env
 from tunnel_scanner import parse_prometheus_metrics, select_best_edges, should_auto_switch
 from web import create_server
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / "scripts"
+if not SCRIPTS_DIR.exists():
+    SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+import install as installer  # noqa: E402
 
 
 def _make_dns_query(domain: str, qtype: int = 1, txid: int = 0x1234) -> bytes:
@@ -338,6 +352,98 @@ ingress:
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_macos_lsof_and_windows_netstat_discovery(self):
+        lsof_sample = (
+            "COMMAND   PID   USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n"
+            "ollama   1234  user   10u  IPv4 0xabc       0t0  TCP 127.0.0.1:11434 (LISTEN)\n"
+            "node     5678  user   12u  IPv6 0xdef       0t0  TCP *:3000 (LISTEN)\n"
+        )
+        lsof_ports = parse_lsof_output(lsof_sample)
+        self.assertEqual(lsof_ports, {11434: "ollama", 3000: "node"})
+
+        tasklist_sample = '"python.exe","4200","Console","1","25,000 K"\r\n"ollama.exe","8812","Console","1","100,000 K"\r\n'
+        pids = parse_tasklist_csv(tasklist_sample)
+        self.assertEqual(pids, {4200: "python.exe", 8812: "ollama.exe"})
+
+        netstat_sample = (
+            "\r\nActive Connections\r\n\r\n"
+            "  Proto  Local Address          Foreign Address        State           PID\r\n"
+            "  TCP    0.0.0.0:3389           0.0.0.0:0              LISTENING       4200\r\n"
+            "  TCP    127.0.0.1:11434        0.0.0.0:0              LISTENING       8812\r\n"
+            "  TCP    [::]:8080              [::]:0                 LISTENING       4200\r\n"
+        )
+        win_ports = parse_netstat_output(netstat_sample, pid_names=pids)
+        self.assertEqual(win_ports[3389], "python.exe")
+        self.assertEqual(win_ports[11434], "ollama.exe")
+        self.assertEqual(win_ports[8080], "python.exe")
+
+        svcs = discover_services(
+            routes=[],
+            containers_override=[],
+            host_ports_override=win_ports,
+            desktop_mode=True,
+        )
+        by_port = {s["port"]: s for s in svcs}
+        self.assertEqual(by_port[3389]["scheme"], "rdp")
+        self.assertEqual(by_port[3389]["service"], "rdp://host.docker.internal:3389")
+        self.assertEqual(by_port[11434]["service"], "http://host.docker.internal:11434")
+        self.assertEqual(by_port[11434]["category"], "recommended")
+
+    def test_native_process_controller_and_args(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            cfg_dir = p / "config"
+            data_dir = p / "state"
+            cfg_dir.mkdir()
+            (cfg_dir / "config.yml").write_text("tunnel: t1\ningress:\n  - service: http_status:404\n", encoding="utf-8")
+            (cfg_dir / "edge.env").write_text(
+                "CF_PROTOCOL=http2\nCF_EDGE_IP_VERSION=4\nCF_EDGES=198.41.200.33:7844,[2606:4700:a8::1]:7844\n",
+                encoding="utf-8",
+            )
+            args = build_cloudflared_args(cfg_dir, "http://127.0.0.1:20241/metrics")
+            self.assertIn("--protocol", args)
+            self.assertIn("http2", args)
+            self.assertIn("--edge-ip-version", args)
+            self.assertIn("4", args)
+            self.assertIn("198.41.200.33:7844", args)
+            self.assertIn("[2606:4700:a8::1]:7844", args)
+            self.assertEqual(args[-1], "run")
+
+            ctrl = NativeProcessController(
+                cloudflared_bin=sys.executable,
+                config_dir=cfg_dir,
+                data_dir=data_dir,
+                extra_args=["-c", "import time; time.sleep(30)"],
+            )
+            try:
+                ok, _ = ctrl.start()
+                self.assertTrue(ok)
+                self.assertTrue(ctrl.is_running())
+                old_pid = ctrl._proc.pid
+                ok2, _ = ctrl.restart_container()
+                self.assertTrue(ok2)
+                self.assertTrue(ctrl.is_running())
+                self.assertNotEqual(ctrl._proc.pid, old_pid)
+            finally:
+                ctrl.stop()
+                self.assertFalse(ctrl.is_running())
+
+    def test_installer_platform_matrix(self):
+        combos = [
+            ("Linux", "x86_64", "linux", "amd64", "cloudflared-linux-amd64", "cfst_linux_amd64.tar.gz"),
+            ("Linux", "aarch64", "linux", "arm64", "cloudflared-linux-arm64", "cfst_linux_arm64.tar.gz"),
+            ("Darwin", "arm64", "darwin", "arm64", "cloudflared-darwin-arm64.tgz", "cfst_darwin_arm64.zip"),
+            ("Darwin", "x86_64", "darwin", "amd64", "cloudflared-darwin-amd64.tgz", "cfst_darwin_amd64.zip"),
+            ("Windows", "AMD64", "windows", "amd64", "cloudflared-windows-amd64.exe", "cfst_windows_amd64.zip"),
+            ("Windows", "ARM64", "windows", "arm64", "cloudflared-windows-amd64.exe", "cfst_windows_arm64.zip"),
+        ]
+        for sys_s, mach_s, exp_os, exp_arch, exp_cfd, exp_cfst in combos:
+            os_n, arch_n = installer.detect_platform(sys_s, mach_s)
+            self.assertEqual((os_n, arch_n), (exp_os, exp_arch))
+            assets = installer.resolve_release_assets(os_n, arch_n)
+            self.assertTrue(assets["cloudflared_url"].endswith(exp_cfd))
+            self.assertEqual(assets["cfst_asset"], exp_cfst)
 
 
 if __name__ == "__main__":

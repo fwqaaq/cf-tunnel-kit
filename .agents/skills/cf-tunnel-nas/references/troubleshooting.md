@@ -79,3 +79,10 @@
 ## 7. 删除路由后 Cloudflare DNS 里仍有 CNAME 记录
 
 **说明**：`cloudflared tunnel login` 签发的 `cert.pem` 仅具备创建和覆盖 CNAME 的权限，不具备删除 DNS 记录的权限。在 Web 面板或 CLI 中删除路由后，`config.yml` 会立即移除该规则并重载容器，外部访问会立刻返回 `404`（不会继续暴露内网服务）。如需彻底清理残留 CNAME，可稍后在 Cloudflare DNS 控制台手动删除。
+
+## 8. macOS / Windows 跨平台部署常见坑位
+
+- **macOS 提示“无法验证开发者”或二进制被拦截**：`scripts/install.py` 会自动对下载的 `cloudflared` 与 `cfst` 执行 `xattr -cr`；如手动下载，请执行 `xattr -cr build/ optimizer/bin/` 解除 Gatekeeper 隔离。
+- **Windows PowerShell 中 `curl` 报错参数不识别**：PowerShell 中的 `curl` 默认是 `Invoke-WebRequest` 的别名。后端代码在 Windows 下会自动显式调用 `C:\Windows\System32\curl.exe`；你在终端手动测试接口时也请改用 `curl.exe` 或 `Invoke-RestMethod`。
+- **macOS / Windows 使用 Docker Desktop 无法访问宿主机端口**：Docker Desktop 运行在虚拟机中，`127.0.0.1` 仅指向容器自身，请改用 `docker compose -f docker-compose.desktop.yml up -d`，并将路由目标地址写成 `http://host.docker.internal:<端口>`（或直接改用免 Docker 的原生模式 `--mode native`）。
+- **Windows 防火墙拦截局域网访问 `:18099` 或 `:18053`**：若需要从局域网其他设备访问控制面板或内置 DNS，请在 Windows Defender 防火墙放行 TCP `18099` 与 UDP `18053` 入站规则，或直接通过公网域名 `https://cf-opt.example.com` 访问。

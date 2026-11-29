@@ -1,4 +1,5 @@
 import json
+import platform
 import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -120,6 +121,9 @@ def create_server(
                         "verify_host": config.VERIFY_HOST,
                         "lan_ip": config.LAN_IP,
                         "dns_port": config.DNS_PORT,
+                        "runtime": config.RUNTIME_MODE,
+                        "platform": platform.system(),
+                        "desktop_mode": config.DESKTOP_MODE,
                         "state": snap,
                     },
                 )

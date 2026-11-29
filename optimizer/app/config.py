@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import secrets
+import shutil
 import threading
 import time
 from copy import deepcopy
@@ -22,16 +23,100 @@ def env_int(name: str, default: int) -> int:
         return default
 
 
+def env_bool(name: str, default: bool = False) -> bool:
+    val = os.environ.get(name)
+    if val is None or val == "":
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+IS_WINDOWS = os.name == "nt"
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+IN_DOCKER = Path("/.dockerenv").exists()
+
+RUNTIME_MODE = env_str("CF_OPT_RUNTIME", "").strip().lower()
+if RUNTIME_MODE not in ("docker", "native"):
+    RUNTIME_MODE = "docker" if IN_DOCKER else "native"
+
+DESKTOP_MODE = env_bool("CF_OPT_DESKTOP_MODE", False)
+
 APP_PORT = env_int("CF_OPT_PORT", 18099)
 DNS_PORT = env_int("CF_OPT_DNS_PORT", 18053)
-DATA_DIR = Path(env_str("CF_OPT_DATA_DIR", "/data"))
-CONFIG_DIR = Path(env_str("CF_OPT_CONFIG_DIR", "/etc/cloudflared"))
+DATA_DIR = Path(env_str("CF_OPT_DATA_DIR", "/data" if IN_DOCKER else str(REPO_ROOT / "optimizer" / "state")))
+CONFIG_DIR = Path(env_str("CF_OPT_CONFIG_DIR", "/etc/cloudflared" if IN_DOCKER else str(REPO_ROOT / "config")))
 WEB_DIR = Path(env_str("CF_OPT_WEB_DIR", str(Path(__file__).resolve().parent.parent / "web")))
 
 BASE_DOMAIN = env_str("CF_OPT_BASE_DOMAIN", "example.com").lower().strip(".")
 TUNNEL_NAME = env_str("CF_OPT_TUNNEL_NAME", "nas-tunnel")
 VERIFY_HOST = env_str("CF_OPT_VERIFY_HOST", f"nas.{BASE_DOMAIN}")
-CLOUDFLARED_BIN = env_str("CF_OPT_CLOUDFLARED_BIN", "/usr/local/bin/cloudflared")
+
+
+def resolve_cloudflared_bin() -> str:
+    explicit = env_str("CF_OPT_CLOUDFLARED_BIN", "")
+    if explicit:
+        return explicit
+    exe = "cloudflared.exe" if IS_WINDOWS else "cloudflared"
+    candidates = [
+        REPO_ROOT / "build" / exe,
+        Path(f"/usr/local/bin/{exe}"),
+        Path(f"/opt/homebrew/bin/{exe}"),
+    ]
+    for p in candidates:
+        if p.exists():
+            return str(p)
+    found = shutil.which(exe)
+    return found or str(REPO_ROOT / "build" / exe)
+
+
+def resolve_cfst_bin() -> str:
+    explicit = env_str("CF_OPT_CFST_BIN", "")
+    if explicit:
+        return explicit
+    exe = "cfst.exe" if IS_WINDOWS else "cfst"
+    bin_dir = REPO_ROOT / "optimizer" / "bin"
+    if bin_dir.exists():
+        for match in bin_dir.rglob(exe):
+            if match.is_file():
+                return str(match)
+    if Path("/usr/local/bin/cfst").exists():
+        return "/usr/local/bin/cfst"
+    found = shutil.which(exe)
+    return found or exe
+
+
+def resolve_curl_bin() -> str:
+    if IS_WINDOWS:
+        sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+        win_curl = Path(sys_root) / "System32" / "curl.exe"
+        if win_curl.exists():
+            return str(win_curl)
+    return shutil.which("curl") or "curl"
+
+
+def resolve_docker_socket() -> str:
+    explicit = env_str("CF_OPT_DOCKER_SOCKET", "")
+    if explicit:
+        return explicit
+    candidates = [
+        Path("/var/run/docker.sock"),
+        Path.home() / ".docker" / "run" / "docker.sock",
+    ]
+    for c in candidates:
+        if c.exists():
+            return str(c)
+    return "/var/run/docker.sock"
+
+
+CLOUDFLARED_BIN = resolve_cloudflared_bin()
+CFST_BIN = resolve_cfst_bin()
+CFST_DIR = Path(
+    env_str(
+        "CF_OPT_CFST_DIR",
+        str(Path(CFST_BIN).resolve().parent) if Path(CFST_BIN).exists() else "/opt/cfst",
+    )
+)
+CURL_BIN = resolve_curl_bin()
+DOCKER_SOCKET = resolve_docker_socket()
 
 PROTECTED_HOSTS = {
     h.strip().lower()
@@ -54,8 +139,6 @@ MANAGED_HOSTS = [
 LAN_IP = env_str("CF_OPT_LAN_IP", "192.168.1.100")
 METRICS_URL = env_str("CF_OPT_METRICS_URL", "http://127.0.0.1:20241/metrics")
 CLOUDFLARED_CONTAINER = env_str("CF_OPT_CLOUDFLARED_CONTAINER", "cloudflared")
-CFST_BIN = env_str("CF_OPT_CFST_BIN", "/usr/local/bin/cfst")
-CFST_DIR = Path(env_str("CF_OPT_CFST_DIR", "/opt/cfst"))
 
 
 def default_state() -> Dict[str, Any]:

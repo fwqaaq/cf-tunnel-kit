@@ -2,9 +2,12 @@ import concurrent.futures
 import csv
 import os
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List
+
+import config
 
 DEFAULT_SPEED_URL = "https://speed.cloudflare.com/__down?bytes=25000000"
 SEED_IPS_V4 = [
@@ -40,15 +43,15 @@ def verify_eyeball_ip(
     tls_ms = 9999.0
     ttfb_ms = 9999.0
     colo = fallback_colo
-    hdr_path = f"/tmp/cf_hdr_{os.getpid()}_{abs(hash(ip)) % 100000}.txt"
+    hdr_path = str(Path(tempfile.gettempdir()) / f"cf_hdr_{os.getpid()}_{abs(hash(ip)) % 100000}.txt")
     try:
         page_res = subprocess.run(
             [
-                "curl",
+                config.CURL_BIN,
                 ip_flag,
                 "-sS",
                 "-o",
-                "/dev/null",
+                os.devnull,
                 "-D",
                 hdr_path,
                 "--max-time",
@@ -151,7 +154,7 @@ def run_eyeball_scan(
     speed_url: str = "",
 ) -> List[Dict[str, Any]]:
     env = clean_direct_env()
-    csv_path = Path("/tmp/cfst_result.csv")
+    csv_path = Path(tempfile.gettempdir()) / "cfst_result.csv"
     if csv_path.exists():
         csv_path.unlink()
 

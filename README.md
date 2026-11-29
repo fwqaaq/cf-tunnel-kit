@@ -1,8 +1,9 @@
 <div align="center">
   <img src="./assets/logo.svg" alt="cf-tunnel-kit 图标" width="96" height="96" />
   <h1>Cloudflare Tunnel 双段优选与路由控制台</h1>
-  <p>面向家庭宽带 NAS 与 Linux 主机的内网穿透、双段节点优选、服务自动发现与可视化路由管理套件</p>
+  <p>面向 Linux / NAS、macOS 与 Windows 的 Cloudflare Tunnel 一键安装、双段节点优选、服务自动发现与可视化路由管理套件</p>
   <p>
+    <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-0284C7" alt="Supported Platforms" />
     <img src="https://img.shields.io/badge/Cloudflare-Tunnel-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Tunnel" />
     <img src="https://img.shields.io/badge/Docker-Compose%20v2-2496ED?logo=docker&logoColor=white" alt="Docker Compose v2" />
     <img src="https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
@@ -17,7 +18,7 @@
 
 ## 简介
 
-本项目是一套自托管的 Cloudflare Tunnel 运维与双段网络加速套件，专为无公网 IPv4 的家庭宽带 NAS（Network Attached Storage，网络附属存储）和 Linux 服务器设计。通过一套轻量容器编排，即可同时解决内网服务免端口 HTTPS 暴露、国内运营商默认 Anycast 路由绕欧丢包，以及日常频繁手改 `config.yml` 的运维痛点。
+本项目是一套自托管的 Cloudflare Tunnel 运维与双段网络加速套件，支持 **Linux / NAS、macOS 与 Windows** 全平台运行。无论是家宽 NAS（Network Attached Storage，网络附属存储）、Mac mini、Windows 主机还是轻量云服务器，只需一套轻量编排或原生守护进程，即可同时解决内网服务免端口 HTTPS 暴露、国内运营商默认 Anycast 路由绕欧丢包，以及日常频繁手改 `config.yml` 的运维痛点。
 
 服务端完全基于 Python 3 标准库、官方 `cloudflared` 静态二进制与 `CloudflareSpeedTest` 构建，无第三方 Python 框架依赖；Web 控制台采用原生静态资源直接托管，不依赖任何前端构建工具链或外部 CDN（Content Delivery Network，内容分发网络），开箱即用。
 
@@ -25,7 +26,8 @@
 
 - **双段全链路节点与协议优选**：同时优化「访客端 → Cloudflare 边缘」与「NAS 回源端 → Tunnel 边缘」两段路径。访客端通过 `CloudflareSpeedTest` 测速并对真实业务域名执行 `HTTP 200` 验活（自动剔除 `403` 节点）；回源端并发扫描全部 40 个 `region1` 与 `region2` 边缘节点，支持 `auto`、`quic` 和 `http2` 一键切换。
 - **可视化路由管理与本地测通**：在 Web 控制台直接增删改查 `hostname ⇄ service` 映射，保存前可点击「测通」实时校验目标端口的 TCP 延迟与 HTTP 状态码，保存后自动完成 `ingress validate` 语法校验与 Cloudflare DNS（Domain Name System，域名系统）CNAME（Canonical Name，规范名称）绑定。
-- **容器与宿主机服务自动发现**：通过 Docker Engine Unix Socket 与 `/proc/net/tcp*` 自动识别宿主机运行中的全部容器与监听端口，按「推荐服务」、「未暴露」、「已暴露」和「敏感服务」智能分级，支持关键词检索与一键填入表单，同时也允许完全自由手写任意内网地址。
+- **全平台双模部署**：支持 **Linux Docker**（`network_mode: host`）、**macOS / Windows 免 Docker 原生守护**（`launchd` / Windows 计划任务，无需安装 Docker Desktop，零虚拟机损耗）以及 **Docker Desktop** 兼容模式，提供统一的 `scripts/install.py` 安装器。
+- **容器与宿主机服务自动发现**：通过 Docker Engine Unix Socket 与宿主机网络表（Linux 读取 `/proc/net/tcp*`、macOS 调用 `lsof`、Windows 调用 `netstat`）自动识别全部运行中容器与本地监听端口，按「推荐服务」、「未暴露」、「已暴露」和「敏感服务」智能分级，支持关键词检索与一键填入表单，同时也允许自由手写任意内网地址。
 - **防抖调度与 15 s 自动回滚保护**：自动择优内置提速门槛（默认 `15 ms`）与冷却窗口（默认 `30 min`）防止频繁切换抖动；任何节点切换或路由变更都会在 15 s 内校验隧道高可用连接数（`ha_connections >= 2`），一旦异常立即自动还原备份配置并重启恢复。
 - **内置轻量优选 DNS 与客户端规则导出**：在 UDP `18053` 端口提供受管域名实时优选解析（新增或删除路由后免重启即时热同步），并一键生成 Clash / Mihomo、Surge / Shadowrocket 和 `hosts` 直连优选配置，根治客户端代理绕路欧洲机房导致的高延迟。
 - **核心入口防误删保护**：自动将控制台域名与 SSH（Secure Shell，安全外壳协议）隧道域名标记为「核心保护路由」，修改或删除前强制要求显式二次确认，避免误操作导致远程失联。
@@ -39,6 +41,16 @@
 | 外出办公笔记本 / 手机 | 导入面板生成的 Clash / Mihomo 或 Surge `DIRECT` + `hosts` 片段 | 同上 | 彻底绕开代理软件的境外绕路，直连高带宽优选节点 |
 | 未配规则的公网访客 | 走 Cloudflare 默认公网橙云 CNAME 解析兜底 | 同上（回源段提速对所有访客生效） | 无需任何客户端配置即可通过标准 HTTPS 443 访问 |
 | 双域名公网全端优选 | 启用 `dns_sync` Webhook 对接外部 DNS 与辅助域 Cloudflare for SaaS | 同上 | 陌生 4G / 5G 移动网络无需配规则也可直接命中优选 IP |
+
+### 全平台运行模式对比
+
+| 运行平台 | 默认推荐模式 | 自启与守护方式 | 目标服务写法 |
+| --- | --- | --- | --- |
+| Linux / NAS（飞牛 fnOS、Debian 等） | Docker（`docker-compose.yml`） | 容器 `restart: unless-stopped` | `http://127.0.0.1:<端口>` |
+| macOS（Apple Silicon / Intel） | 原生守护（`CF_OPT_RUNTIME=native`） | `launchd` 用户代理（免 `sudo`） | `http://127.0.0.1:<端口>` |
+| Windows（x64 / ARM64） | 原生守护（`CF_OPT_RUNTIME=native`） | 计划任务 `schtasks` 静默后台启动 | `http://127.0.0.1:<端口>` |
+| macOS / Windows（已装 Docker） | Docker Desktop（`docker-compose.desktop.yml`） | 容器端口映射（`18099` / `18053`） | `http://host.docker.internal:<端口>` |
+| 轻量 Linux VPS（无 Docker） | 原生守护（`CF_OPT_RUNTIME=native`） | `systemd --user` 用户服务 | `http://127.0.0.1:<端口>` |
 
 ## 系统架构与安全切换流程
 
@@ -63,21 +75,92 @@ flowchart TD
 
 ## 快速开始
 
-### 前置条件
+### 使用 AI 一键安装（推荐）
 
-在开始部署前，请确认具备以下环境条件：
+项目内置了标准化的 AI 运维技能 `.agents/skills/cf-tunnel-nas/`，兼容 Antigravity、Claude Code、Codex、Cursor 等主流 AI 编程助手。安装好 Skill 后，只需把一句话发给 AI，整个环境检测、下载安装、隧道创建、DNS 绑定、开机自启与全链路验证均由 AI 交互完成（全程只需你在浏览器点击一次 Cloudflare 授权链接）。
+
+**（1）一行命令安装 Skill 到全局目录**
+
+macOS / Linux 终端执行：
+
+```bash
+git clone <your-repo-url> ~/.cf-tunnel-kit && mkdir -p ~/.agents/skills && ln -sfn ~/.cf-tunnel-kit/.agents/skills/cf-tunnel-nas ~/.agents/skills/cf-tunnel-nas
+```
+
+Windows PowerShell 执行：
+
+```powershell
+git clone <your-repo-url> "$env:USERPROFILE\.cf-tunnel-kit"; New-Item -ItemType Directory -Force "$env:USERPROFILE\.agents\skills" | Out-Null; Copy-Item -Recurse -Force "$env:USERPROFILE\.cf-tunnel-kit\.agents\skills\cf-tunnel-nas" "$env:USERPROFILE\.agents\skills\cf-tunnel-nas"
+```
+
+> [!TIP]
+> 如果你使用的是 Claude Code（读取 `~/.claude/skills/`），将上述目标目录中的 `.agents/skills` 替换为 `.claude/skills` 即可。
+
+**（2）直接复制以下指令发给 AI**
+
+- **场景 A：在当前电脑（macOS / Windows / Linux）一键安装**
+
+```text
+请使用 cf-tunnel-nas skill，帮我在当前这台电脑上全自动安装 Cloudflare Tunnel 和 cf-optimizer 优选控制台。先检查系统环境与正在监听的本地端口，再通过交互向我确认域名与需要暴露的服务，全程由你完成安装和健康验证。
+```
+
+- **场景 B：通过 SSH 在远端 NAS 或 Linux 服务器一键安装**
+
+```text
+请使用 cf-tunnel-nas skill，通过 SSH 连接到我的服务器（主机地址：<服务器地址或别名>，用户名：<SSH用户名>），全程由你安装 Cloudflare Tunnel、cf-optimizer 优选控制台并配置 VS Code Remote-SSH。有需要确认的域名、网络协议或端口问题请用交互方式问我。
+```
+
+- **场景 C：日常一键添加服务路由或排查慢速**
+
+```text
+请使用 cf-tunnel-nas skill，帮我扫描 NAS 上正在运行的服务并推荐适合暴露的端口；或者帮我把本地 8080 端口挂到 Cloudflare Tunnel，并执行一次联通/电信优选测速与排查。
+```
+
+### 手动部署前置条件
+
+若希望手动执行命令行部署，请确认具备以下条件：
 
 - 一个已将权威 NS（Name Server，域名服务器）托管在 Cloudflare 的域名（下文统一以 `example.com` 占位）
-- 已安装 Docker 与 Docker Compose v2 的 Linux 主机或 NAS（支持 `x86_64` 与 `arm64` 架构）
-- 当前操作用户已加入 `docker` 用户组（可通过 `id` 命令确认，全程无需 `sudo` 权限）
+- **原生模式（macOS / Windows / 轻量 Linux）**：Python 3.10 及以上版本，**无需安装 Docker**
+- **Docker 模式（Linux / NAS / Docker Desktop）**：Docker 与 Docker Compose v2，Linux 下建议当前用户已加入 `docker` 用户组
 
-### 新主机首次部署
+### 使用跨平台安装器一键部署（推荐手动方式）
 
-**（1）克隆仓库并配置环境变量**
+在 Linux、macOS 或 Windows 上克隆仓库后，可直接运行统一 Python 安装器 `scripts/install.py`（Linux 自动选用 Docker 模式，macOS / Windows 自动选用免 Docker 原生守护模式）：
+
+**（1）克隆仓库**
 
 ```bash
 git clone <your-repo-url> cf-tunnel-kit
 cd cf-tunnel-kit
+```
+
+**（2）运行跨平台安装器**
+
+macOS / Linux 执行：
+
+```bash
+python3 scripts/install.py --install-service
+```
+
+Windows PowerShell 执行：
+
+```powershell
+py -3 scripts/install.py --install-service
+```
+
+脚本会自动识别系统与架构（`amd64` / `arm64`）并下载官方 `cloudflared` 与 `CloudflareSpeedTest`，引导你完成一次浏览器授权、创建隧道、绑定首批域名、注册开机自启（`launchd` / `schtasks` / `systemd` / Docker Compose）并打印控制台登录密码。
+
+> [!NOTE]
+> 如果你在 macOS 或 Windows 上明确希望使用 **Docker Desktop** 而非原生模式，可在执行 `install.py` 时追加 `--mode docker`，或手动拉取二进制后运行 `docker compose -f docker-compose.desktop.yml up -d`（目标服务地址需使用 `http://host.docker.internal:<端口>`）。
+
+### Linux / NAS Shell 脚本分步部署
+
+若在 Linux / NAS 上偏好传统 Shell 分步操作：
+
+**（1）配置环境变量**
+
+```bash
 cp .deploy.env.example .env
 ```
 
@@ -93,23 +176,14 @@ CF_OPT_VERIFY_HOST=nas.example.com
 CF_OPT_LAN_IP=192.168.1.100
 ```
 
-**（2）拉取官方静态二进制文件**
-
-脚本会自动识别 `amd64` 或 `arm64` 架构，直连 GitHub Releases 下载最新官方 `cloudflared` 与 `CloudflareSpeedTest` 二进制（避免家庭宽带拉取 Docker Hub 多层镜像卡顿超时）：
+**（2）拉取官方静态二进制并初始化**
 
 ```bash
 ./scripts/fetch-binaries.sh
-```
-
-**（3）执行一键初始化与浏览器授权**
-
-```bash
 ./scripts/init-tunnel.sh
 ```
 
-脚本会自动构建本地镜像、生成 `chmod 600` 的随机强密码文件 `optimizer/state/auth.env`，并在终端打印一条 Cloudflare 授权链接。在浏览器打开该链接并选择 `example.com` 授权后，脚本会自动创建隧道、绑定初始域名（`nas`、`cf-opt`、`ssh`）并启动双容器。
-
-**（4）验证服务健康状态**
+**（3）验证服务健康状态**
 
 ```bash
 curl -sS http://127.0.0.1:18099/healthz
@@ -261,7 +335,8 @@ cf-tunnel-kit/
 │   ├── logo.svg                    # Apple 圆角玻璃质感项目图标
 │   └── console-preview.svg         # Web 控制台高清矢量界面预览图
 ├── cli/
-│   └── cf-opt                      # 宿主机命令行工具（支持状态、测速、路由与规则导出）
+│   ├── cf-opt                      # Linux / macOS 命令行工具（支持状态、测速、路由与规则导出）
+│   └── cf-opt.cmd                  # Windows CMD / PowerShell 命令行包装器
 ├── config/
 │   ├── config.yml.example          # Cloudflare Tunnel Ingress 路由模板
 │   └── edge.env.example            # 回源节点与传输协议动态参数模板
@@ -276,26 +351,29 @@ cf-tunnel-kit/
 │   └── tests/
 │       └── test_optimizer.py       # 全链路单元测试套件
 ├── scripts/
-│   ├── fetch-binaries.sh           # 自动识别架构并下载最新 cloudflared 与 CloudflareST
-│   ├── init-tunnel.sh              # 新主机首次部署引导与自动授权建隧道脚本
+│   ├── install.py                  # 全平台（Linux / macOS / Windows）统一一键安装与自启注册器
+│   ├── fetch-binaries.sh           # Linux / macOS 架构探测与二进制下载脚本
+│   ├── init-tunnel.sh              # Linux / NAS Docker 引导与自动授权建隧道脚本
 │   └── deploy-nas.sh               # 本地单测校验与远端 NAS 无损增量发布脚本
-├── .agents/skills/cf-tunnel-nas/   # AI 代理自动化部署与排障 Skill
+├── .agents/skills/cf-tunnel-nas/   # AI 代理全平台一键安装与排障 Skill
 ├── .deploy.env.example             # 远端发布配置模板
-└── docker-compose.yml              # 全参数化双容器编排文件
+├── docker-compose.yml              # Linux / NAS 宿主机网络双容器编排文件
+└── docker-compose.desktop.yml      # macOS / Windows Docker Desktop 兼容编排文件
 ```
 
 ### 核心模块职责
 
 | 模块路径 | 职责说明 |
 | --- | --- |
-| `optimizer/app/main.py` | 应用主入口，负责装配状态存储、内置 UDP DNS、后台双调度线程与 HTTP 服务器，并处理信号优雅退出 |
-| `optimizer/app/config.py` | 环境变量解析、线程安全原子 JSON 持久化（`StateStore`）及常量时间比对会话认证（`AuthManager`） |
+| `optimizer/app/main.py` | 应用主入口，按 `CF_OPT_RUNTIME` 选择 Docker 或原生守护模式，装配服务、调度与优雅退出 |
+| `optimizer/app/runtime_ctrl.py` | 运行时控制器，提供 Docker Socket/CLI 与跨平台原生 `cloudflared` 子进程守护及热重启 |
+| `optimizer/app/config.py` | 跨平台路径与二进制探测、环境变量解析、原子 JSON 持久化（`StateStore`）及会话认证（`AuthManager`） |
 | `optimizer/app/engine.py` | 核心协调器，串联双段定时测速、手动锁定、动态受管域名聚合与多格式客户端规则生成 |
 | `optimizer/app/tunnel_scanner.py` | 并发探测 `region1` 与 `region2` 共 40 个回源节点延迟丢包、解析 Prometheus 指标并执行防抖切换判定 |
-| `optimizer/app/tunnel_mgr.py` | 白名单校验生成 `edge.env`，执行容器平滑重启及 15 s 指标与公网探活失败自动回滚 |
+| `optimizer/app/tunnel_mgr.py` | 白名单校验生成 `edge.env`，通过运行时控制器平滑重启及 15 s 指标与公网探活失败自动回滚 |
 | `optimizer/app/eyeball_scanner.py` | 调用 `CloudflareSpeedTest` 扫描全网 IP 段，并发对目标域名做真实 `HTTP 200` 与机房代码验活 |
 | `optimizer/app/routes_mgr.py` | 无依赖解析与渲染 `config.yml`、本地端口测通、调用 `ingress validate` 与 `route dns` 及路由级回滚保护 |
-| `optimizer/app/service_discovery.py` | 读取 Docker `/containers/json` 与 `/proc/net/tcp*` 自动发现本地服务、智能风险分级并关联已暴露域名 |
+| `optimizer/app/service_discovery.py` | 跨平台自动发现本地服务（Docker + Linux `/proc` / macOS `lsof` / Windows `netstat`），智能分级并关联域名 |
 | `optimizer/app/dns_server.py` | 基于标准库实现的 RFC 1035 轻量 UDP DNS 服务器，支持受管域名动态热同步与非受管域名上游转发 |
 | `optimizer/app/dns_sync.py` | 可插拔外部 DNS Webhook 回调模块，预留双域名 Cloudflare for SaaS 自动化对接能力 |
 | `optimizer/app/docker_api.py` | 基于 Unix Domain Socket 的零依赖 Docker Engine HTTP 客户端，支持容器查询与重启 |
@@ -307,7 +385,7 @@ cf-tunnel-kit/
 
 ```bash
 # Python 字节码语法静态检查
-python3 -m py_compile optimizer/app/*.py optimizer/tests/*.py cli/cf-opt
+python3 -m py_compile optimizer/app/*.py optimizer/tests/*.py scripts/install.py cli/cf-opt
 
 # 运行全部单元测试
 python3 -m unittest discover -s optimizer/tests -v

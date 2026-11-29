@@ -76,8 +76,9 @@ function render(){
   const tn = st.tunnel;
   const m = tn.live_metrics || {};
 
+  const rtLabel = DATA.runtime === 'native' ? `原生守护 (${DATA.platform || 'Host'})` : `Docker (${DATA.platform || 'Linux'})`;
   document.getElementById('subtitle').textContent =
-    `隧道: ${DATA.tunnel_name || 'tunnel'} · 受管域名: ${DATA.managed_hosts.join(', ')} · 内置优选 DNS: ${DATA.lan_ip}:${DATA.dns_port}`;
+    `隧道: ${DATA.tunnel_name || 'tunnel'} · 模式: ${rtLabel} · 受管域名: ${DATA.managed_hosts.join(', ')} · 内置优选 DNS: ${DATA.lan_ip}:${DATA.dns_port}`;
   document.getElementById('verifyHostLabel').textContent = DATA.verify_host;
   document.getElementById('dnsTip').textContent =
     `内置轻量优选 DNS 已监听在 ${DATA.lan_ip}:${DATA.dns_port}（UDP），路由器或 Clash nameserver-policy 指向该地址即可全自动跟随当前最快节点。`;

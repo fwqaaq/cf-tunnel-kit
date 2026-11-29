@@ -41,7 +41,7 @@
 - `CF_OPT_AUTH_FILE`：默认自动定位同级目录下的 `optimizer/state/auth.env`。
 - `CF_OPT_TOKEN`：直接指定 Bearer Token（优先级高于文件）。
 
-常用子命令：
+常用子命令（Windows 下使用 `cf-opt.cmd`）：
 
 ```bash
 cf-opt status

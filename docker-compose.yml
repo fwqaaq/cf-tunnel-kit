@@ -31,6 +31,7 @@ services:
     env_file:
       - ./optimizer/state/auth.env
     environment:
+      - CF_OPT_RUNTIME=docker
       - CF_OPT_PORT=${CF_OPT_PORT:-18099}
       - CF_OPT_DNS_PORT=${CF_OPT_DNS_PORT:-18053}
       - CF_OPT_DATA_DIR=/data

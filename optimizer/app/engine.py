@@ -34,6 +34,7 @@ class OptimizerEngine:
             container_name=config.CLOUDFLARED_CONTAINER,
             metrics_url=config.METRICS_URL,
             protected_hosts=config.PROTECTED_HOSTS,
+            controller=tunnel_mgr.docker,
         )
         self._eyeball_lock = threading.Lock()
         self._tunnel_lock = threading.Lock()

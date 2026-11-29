@@ -19,7 +19,7 @@ set -a && . "$DEPLOY_ENV" && set +a
 : "${DEPLOY_DIR:?DEPLOY_DIR is required in .deploy.env}"
 
 echo "==> 1. Running local syntax check & unit tests..."
-python3 -m py_compile "$ROOT_DIR"/optimizer/app/*.py "$ROOT_DIR"/optimizer/tests/*.py "$ROOT_DIR"/cli/cf-opt
+python3 -m py_compile "$ROOT_DIR"/optimizer/app/*.py "$ROOT_DIR"/optimizer/tests/*.py "$ROOT_DIR"/scripts/install.py "$ROOT_DIR"/cli/cf-opt
 python3 -m unittest discover -s "$ROOT_DIR/optimizer/tests" -v
 
 echo "==> 2. Syncing project files to ${DEPLOY_HOST}:${DEPLOY_DIR} (excluding config/, state/, binaries)..."
@@ -46,6 +46,7 @@ COPYFILE_DISABLE=1 tar -C "$ROOT_DIR" \
   --exclude='*.pyc' \
   -cf - \
   docker-compose.yml \
+  docker-compose.desktop.yml \
   README.md \
   assets \
   .gitignore \
@@ -87,7 +88,7 @@ ${REMOTE_ENV_CONTENT}
 ENVEOF
 chmod 600 "\$DEPLOY_DIR/.env"
 
-chmod 755 docker/entrypoint-cloudflared.sh cli/cf-opt scripts/*.sh
+chmod 755 docker/entrypoint-cloudflared.sh cli/cf-opt scripts/*.sh scripts/install.py
 mkdir -p "\$HOME/.local/bin"
 ln -sf "\$DEPLOY_DIR/cli/cf-opt" "\$HOME/.local/bin/cf-opt"
 ln -sf "\$DEPLOY_DIR/cli/cf-opt" "\$DEPLOY_DIR/cf-opt"
