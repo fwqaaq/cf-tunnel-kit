@@ -23,6 +23,9 @@ COPY optimizer/app /app
 COPY optimizer/web /app/web
 COPY optimizer/tests /app/tests
 COPY scripts/install.py /app/scripts/install.py
+COPY cli/cf-opt /usr/local/bin/cf-opt
+RUN chmod 755 /usr/local/bin/cf-opt
 
+ENV CF_OPT_AUTH_FILE=/data/auth.env
 EXPOSE 18099 18053/udp
 ENTRYPOINT ["python3", "-u", "/app/main.py"]

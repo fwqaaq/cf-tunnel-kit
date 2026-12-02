@@ -32,6 +32,7 @@ fi
 COPYFILE_DISABLE=1 tar -C "$ROOT_DIR" \
   --exclude='.git' \
   --exclude='.deploy.env' \
+  --exclude='.deploy.*.env' \
   --exclude='.env' \
   --exclude='config/cert.pem' \
   --exclude='config/*.json' \
@@ -78,10 +79,17 @@ CF_OPT_DNS_PORT=${CF_OPT_DNS_PORT:-18053}
 EOF
 )"
 
-ssh "${SSH_ARGS[@]}" "$DEPLOY_HOST" bash -s -- "$DEPLOY_DIR" << REMOTE
+ssh "${SSH_ARGS[@]}" "$DEPLOY_HOST" bash -s -- "$DEPLOY_DIR" "${DOCKER_BUILD_NETWORK:-}" << REMOTE
 set -euo pipefail
 DEPLOY_DIR="\$1"
+BUILD_NET="\${2:-}"
 cd "\$DEPLOY_DIR"
+
+if [ -n "\$BUILD_NET" ]; then
+  set -- --network="\$BUILD_NET"
+else
+  set --
+fi
 
 cat > "\$DEPLOY_DIR/.env" << 'ENVEOF'
 ${REMOTE_ENV_CONTENT}
@@ -93,8 +101,13 @@ mkdir -p "\$HOME/.local/bin"
 ln -sf "\$DEPLOY_DIR/cli/cf-opt" "\$HOME/.local/bin/cf-opt"
 ln -sf "\$DEPLOY_DIR/cli/cf-opt" "\$DEPLOY_DIR/cf-opt"
 
+if ! docker image inspect cloudflared:local >/dev/null 2>&1; then
+  echo "--- Building cloudflared:local ---"
+  docker build "\$@" -f docker/cloudflared.Dockerfile -t cloudflared:local .
+fi
+
 echo "--- Building cf-optimizer:local ---"
-docker build -f docker/optimizer.Dockerfile -t cf-optimizer:local .
+docker build "\$@" -f docker/optimizer.Dockerfile -t cf-optimizer:local .
 
 echo "--- Running container unit tests ---"
 docker run --rm --entrypoint python3 cf-optimizer:local -m unittest discover -s /app/tests -v
@@ -105,11 +118,20 @@ sleep 4
 
 echo "--- Health & static assets verification ---"
 docker ps --filter name="cloudflared|cf-optimizer" --format "table {{.Names}}\t{{.Image}}\t{{.Status}}"
-curl -fsS "http://127.0.0.1:${CF_OPT_PORT:-18099}/healthz" && echo ""
-curl -fsS -o /dev/null -w "GET / -> %{http_code} (%{content_type})\n" "http://127.0.0.1:${CF_OPT_PORT:-18099}/"
-curl -fsS -o /dev/null -w "GET /styles.css -> %{http_code} (%{content_type})\n" "http://127.0.0.1:${CF_OPT_PORT:-18099}/styles.css"
-curl -fsS -o /dev/null -w "GET /app.js -> %{http_code} (%{content_type})\n" "http://127.0.0.1:${CF_OPT_PORT:-18099}/app.js"
-"\$DEPLOY_DIR/cli/cf-opt" routes list
+curl --noproxy '*' -fsS "http://127.0.0.1:${CF_OPT_PORT:-18099}/healthz" && echo ""
+curl --noproxy '*' -fsS -o /dev/null -w "GET / -> %{http_code} (%{content_type})\n" "http://127.0.0.1:${CF_OPT_PORT:-18099}/"
+curl --noproxy '*' -fsS -o /dev/null -w "GET /styles.css -> %{http_code} (%{content_type})\n" "http://127.0.0.1:${CF_OPT_PORT:-18099}/styles.css"
+curl --noproxy '*' -fsS -o /dev/null -w "GET /app.js -> %{http_code} (%{content_type})\n" "http://127.0.0.1:${CF_OPT_PORT:-18099}/app.js"
+if command -v python3 >/dev/null 2>&1; then
+  "\$DEPLOY_DIR/cli/cf-opt" routes list
+else
+  docker run --rm --network=host \
+    -v "\$DEPLOY_DIR/cli/cf-opt:/tmp/cf-opt:ro" \
+    -v "\$DEPLOY_DIR/optimizer/state/auth.env:/tmp/auth.env:ro" \
+    -e CF_OPT_AUTH_FILE=/tmp/auth.env \
+    -e "CF_OPT_URL=http://127.0.0.1:${CF_OPT_PORT:-18099}" \
+    --entrypoint python3 cf-optimizer:local /tmp/cf-opt routes list
+fi
 REMOTE
 
 echo "==> Deployment complete and verified."

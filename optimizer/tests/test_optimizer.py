@@ -12,7 +12,9 @@ WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from config import AuthManager, StateStore
+from unittest import mock
+
+from config import AuthManager, StateStore, resolve_docker_socket
 from dns_server import PreferredDNSServer, build_dns_response, parse_dns_question
 from engine import OptimizerEngine
 from routes_mgr import (
@@ -444,6 +446,46 @@ ingress:
             assets = installer.resolve_release_assets(os_n, arch_n)
             self.assertTrue(assets["cloudflared_url"].endswith(exp_cfd))
             self.assertEqual(assets["cfst_asset"], exp_cfst)
+
+    def test_resolve_docker_socket_without_home(self):
+        with mock.patch("config.env_str", return_value=""), mock.patch("config.Path.home", side_effect=RuntimeError("no home")):
+            sock = resolve_docker_socket()
+            self.assertEqual(sock, "/var/run/docker.sock")
+
+    def test_docker_client_restart_kill_fallback(self):
+        from docker_api import DockerClient
+
+        cli = DockerClient("/nonexistent.sock")
+        calls = []
+
+        def fake_ok(method, path, timeout=20.0):
+            calls.append((method, path))
+            return 204, ""
+
+        with mock.patch.object(cli, "_request", side_effect=fake_ok):
+            ok, _ = cli.restart_container("cloudflared", stop_timeout=5)
+            self.assertTrue(ok)
+            self.assertEqual(calls, [("POST", "/containers/cloudflared/stop?t=5"), ("POST", "/containers/cloudflared/start")])
+
+        calls.clear()
+
+        def fake_timeout(method, path, timeout=20.0):
+            calls.append((method, path))
+            if "/stop" in path:
+                raise TimeoutError("stop stalled")
+            return 204, ""
+
+        with mock.patch.object(cli, "_request", side_effect=fake_timeout):
+            ok, _ = cli.restart_container("cloudflared", stop_timeout=5)
+            self.assertTrue(ok)
+            self.assertEqual(
+                calls,
+                [
+                    ("POST", "/containers/cloudflared/stop?t=5"),
+                    ("POST", "/containers/cloudflared/kill"),
+                    ("POST", "/containers/cloudflared/start"),
+                ],
+            )
 
 
 if __name__ == "__main__":

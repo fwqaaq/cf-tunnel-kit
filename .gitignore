@@ -1,6 +1,7 @@
 # Private environment & deployment overrides
 .env
 .deploy.env
+.deploy.*.env
 
 # Cloudflare Tunnel credentials & live config
 config/cert.pem

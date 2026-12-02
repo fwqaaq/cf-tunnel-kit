@@ -97,10 +97,11 @@ def resolve_docker_socket() -> str:
     explicit = env_str("CF_OPT_DOCKER_SOCKET", "")
     if explicit:
         return explicit
-    candidates = [
-        Path("/var/run/docker.sock"),
-        Path.home() / ".docker" / "run" / "docker.sock",
-    ]
+    candidates = [Path("/var/run/docker.sock")]
+    try:
+        candidates.append(Path.home() / ".docker" / "run" / "docker.sock")
+    except RuntimeError:
+        pass
     for c in candidates:
         if c.exists():
             return str(c)

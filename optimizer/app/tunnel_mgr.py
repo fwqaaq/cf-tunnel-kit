@@ -79,7 +79,7 @@ def _probe_public_http(host: str, eyeball_ip: str = "") -> Tuple[bool, int]:
     ips_to_try = []
     if eyeball_ip:
         ips_to_try.append(eyeball_ip)
-    for fallback in ("162.159.135.42", "108.162.198.1"):
+    for fallback in ("162.159.135.42", "108.162.198.1", "172.64.52.164"):
         if fallback not in ips_to_try:
             ips_to_try.append(fallback)
 

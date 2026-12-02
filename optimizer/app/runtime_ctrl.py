@@ -112,7 +112,7 @@ class DockerController:
                 [docker_bin, "restart", "-t", str(stop_timeout), target],
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=90,
             )
             if res.returncode == 0:
                 return True, "restarted via docker cli"

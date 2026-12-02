@@ -33,13 +33,30 @@ class DockerClient:
             conn.close()
 
     def restart_container(self, name: str, stop_timeout: int = 5) -> Tuple[bool, str]:
+        stop_wait = float(max(12, stop_timeout + 8))
+        need_kill = False
+        try:
+            st, body = self._request(
+                "POST", f"/containers/{name}/stop?t={stop_timeout}", timeout=stop_wait
+            )
+            if st not in (204, 304) and not (200 <= st < 300):
+                need_kill = True
+        except Exception:
+            need_kill = True
+
+        if need_kill:
+            try:
+                self._request("POST", f"/containers/{name}/kill", timeout=15.0)
+            except Exception:
+                pass
+
         try:
             status, body = self._request(
-                "POST", f"/containers/{name}/restart?t={stop_timeout}", timeout=30.0
+                "POST", f"/containers/{name}/start", timeout=90.0
             )
-            if 200 <= status < 300:
+            if 200 <= status < 300 or status == 304:
                 return True, "restarted"
-            return False, f"docker restart HTTP {status}: {body[:200]}"
+            return False, f"docker start HTTP {status}: {body[:200]}"
         except Exception as exc:
             return False, f"docker socket error: {exc}"
 
