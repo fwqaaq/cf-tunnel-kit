@@ -27,13 +27,22 @@ if [ ! -f "$ROOT_DIR/build/cloudflared" ] || [ -z "$(find "$ROOT_DIR/optimizer/b
 fi
 
 echo "==> Building local Docker images..."
-docker build -f docker/cloudflared.Dockerfile -t cloudflared:local .
-docker build -f docker/optimizer.Dockerfile -t cf-optimizer:local .
+BUILD_NET_ARGS=()
+if [ -n "${DOCKER_BUILD_NETWORK:-}" ]; then
+  BUILD_NET_ARGS=(--network="${DOCKER_BUILD_NETWORK}")
+fi
+docker build "${BUILD_NET_ARGS[@]}" -f docker/cloudflared.Dockerfile -t cloudflared:local .
+docker build "${BUILD_NET_ARGS[@]}" -f docker/optimizer.Dockerfile -t cf-optimizer:local .
 
 AUTH_FILE="$ROOT_DIR/optimizer/state/auth.env"
 if [ ! -f "$AUTH_FILE" ]; then
   echo "==> Generating Web UI password & API token ($AUTH_FILE)..."
-  python3 - << 'PY' > "$AUTH_FILE"
+  if command -v python3 >/dev/null 2>&1; then
+    PY_RUN=(python3 -)
+  else
+    PY_RUN=(docker run --rm -i --entrypoint python3 cf-optimizer:local -)
+  fi
+  "${PY_RUN[@]}" << 'PY' > "$AUTH_FILE"
 import secrets
 alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
 print("CF_OPT_PASSWORD=" + "".join(secrets.choice(alphabet) for _ in range(16)))

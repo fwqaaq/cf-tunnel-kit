@@ -112,13 +112,32 @@ class DockerController:
                 [docker_bin, "restart", "-t", str(stop_timeout), target],
                 capture_output=True,
                 text=True,
-                timeout=90,
+                timeout=45,
             )
             if res.returncode == 0:
                 return True, "restarted via docker cli"
-            return False, (res.stderr or res.stdout).strip()[:200]
+            cli_err = (res.stderr or res.stdout).strip()[:200]
         except Exception as exc:
-            return False, f"docker cli error: {exc}"
+            cli_err = f"docker cli error: {exc}"
+
+        try:
+            subprocess.run(
+                [docker_bin, "kill", target],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            res_start = subprocess.run(
+                [docker_bin, "start", target],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            if res_start.returncode == 0:
+                return True, "restarted via docker cli (kill+start)"
+            return False, (res_start.stderr or res_start.stdout).strip()[:200] or cli_err
+        except Exception as exc:
+            return False, f"{cli_err}; kill+start fallback error: {exc}"
 
     def list_containers(self) -> list:
         if os.name != "nt" and Path(self.socket_path).exists():

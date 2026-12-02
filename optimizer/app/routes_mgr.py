@@ -1,10 +1,14 @@
+import base64
 import ipaddress
+import json
 import os
 import re
 import socket
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
@@ -337,6 +341,124 @@ def _atomic_write(path: Path, content: str) -> None:
     os.replace(tmp, path)
 
 
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+
+
+def parse_argo_cert_token(cert_path: Path) -> Optional[Dict[str, str]]:
+    if not cert_path.exists():
+        return None
+    try:
+        raw = cert_path.read_text(encoding="utf-8", errors="replace")
+        b64 = "".join(
+            line.strip()
+            for line in raw.splitlines()
+            if line.strip() and not line.strip().startswith("-----")
+        )
+        if not b64:
+            return None
+        b64 += "=" * (-len(b64) % 4)
+        payload = json.loads(base64.b64decode(b64).decode("utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        account_id = str(payload.get("accountID") or "").strip()
+        api_token = str(payload.get("apiToken") or "").strip()
+        zone_id = str(payload.get("zoneID") or "").strip()
+        if not account_id or not api_token:
+            return None
+        return {"account_id": account_id, "api_token": api_token, "zone_id": zone_id}
+    except Exception:
+        return None
+
+
+def build_remote_ingress_payload(
+    parsed_cfg: Dict[str, Any],
+    base_config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    ingress: List[Dict[str, Any]] = []
+    for r in parsed_cfg.get("routes") or []:
+        entry: Dict[str, Any] = {
+            "hostname": r["hostname"],
+            "service": r["service"],
+        }
+        origin_req: Dict[str, Any] = {}
+        if r.get("no_tls_verify"):
+            origin_req["noTLSVerify"] = True
+        host_hdr = str(r.get("http_host_header") or "").strip()
+        if host_hdr:
+            origin_req["httpHostHeader"] = host_hdr
+        if origin_req:
+            entry["originRequest"] = origin_req
+        ingress.append(entry)
+    ingress.append({"service": "http_status:404"})
+
+    cfg = dict(base_config) if isinstance(base_config, dict) else {}
+    if "warp-routing" not in cfg:
+        cfg["warp-routing"] = {"enabled": False}
+    cfg["ingress"] = ingress
+    return {"config": cfg}
+
+
+def _default_sync_remote_config(
+    cert_path: Path,
+    parsed_cfg: Dict[str, Any],
+) -> Tuple[bool, str]:
+    tunnel_id = str(parsed_cfg.get("tunnel") or "").strip()
+    if (
+        not tunnel_id
+        or tunnel_id == "00000000-0000-0000-0000-000000000000"
+        or not UUID_RE.match(tunnel_id)
+    ):
+        return True, "skipped"
+    tok = parse_argo_cert_token(cert_path)
+    if not tok:
+        return True, "skipped"
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    headers = {
+        "Authorization": f"Bearer {tok['api_token']}",
+        "Content-Type": "application/json",
+    }
+    base_url = f"https://api.cloudflare.com/client/v4/accounts/{tok['account_id']}/cfd_tunnel/{tunnel_id}"
+
+    try:
+        req_meta = urllib.request.Request(base_url, headers=headers, method="GET")
+        with opener.open(req_meta, timeout=10) as resp:
+            meta = json.loads(resp.read().decode("utf-8", errors="replace"))
+        config_src = str((meta.get("result") or {}).get("config_src") or "").strip().lower()
+    except Exception as exc:
+        return True, f"remote check skipped: {exc}"
+
+    if config_src != "cloudflare":
+        return True, "local"
+
+    existing_cfg: Dict[str, Any] = {}
+    try:
+        req_cfg = urllib.request.Request(f"{base_url}/configurations", headers=headers, method="GET")
+        with opener.open(req_cfg, timeout=10) as resp:
+            cfg_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        res_obj = cfg_data.get("result") or {}
+        if isinstance(res_obj.get("config"), dict):
+            existing_cfg = res_obj["config"]
+    except Exception:
+        existing_cfg = {}
+
+    payload = json.dumps(build_remote_ingress_payload(parsed_cfg, existing_cfg)).encode("utf-8")
+    try:
+        req_put = urllib.request.Request(
+            f"{base_url}/configurations", data=payload, headers=headers, method="PUT"
+        )
+        with opener.open(req_put, timeout=15) as resp:
+            put_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if 200 <= resp.status < 300 and put_data.get("success") is True:
+                return True, "synced"
+            return False, f"云端受管隧道配置同步失败: {put_data.get('errors') or put_data}"
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:200]
+        return False, f"云端受管隧道配置同步失败 (HTTP {exc.code}): {err_body}"
+    except Exception as exc:
+        return False, f"云端受管隧道配置同步失败: {exc}"
+
+
 class RoutesManager:
     def __init__(
         self,
@@ -352,6 +474,7 @@ class RoutesManager:
         metrics_reader: Optional[Callable[[str], Dict[str, Any]]] = None,
         validator: Optional[Callable[[str, Path], Tuple[bool, str]]] = None,
         dns_router: Optional[Callable[[str, Path, str, str, bool], Tuple[bool, str]]] = None,
+        remote_syncer: Optional[Callable[[Path, Dict[str, Any]], Tuple[bool, str]]] = None,
     ):
         self.config_dir = config_dir
         self.config_path = config_dir / "config.yml"
@@ -374,6 +497,7 @@ class RoutesManager:
         self.read_metrics = metrics_reader or read_cloudflared_metrics
         self.validate_yml = validator or _default_validate_yml
         self.route_dns = dns_router or _default_route_dns
+        self.sync_remote = remote_syncer or _default_sync_remote_config
 
     def _read_parsed(self) -> Tuple[Dict[str, Any], str]:
         if not self.config_path.exists():
@@ -562,10 +686,22 @@ class RoutesManager:
             _atomic_write(self.backup_path, prev_raw)
         _atomic_write(self.config_path, new_raw)
 
+        new_parsed = parse_config_yml(new_raw)
+        sync_ok, sync_msg = self.sync_remote(self.cert_path, new_parsed)
+        if not sync_ok:
+            if prev_raw:
+                _atomic_write(self.config_path, prev_raw)
+            store.add_history("routes", "rollback", f"{action} 云端同步失败({sync_msg})，已还原 config.yml", ok=False)
+            return {"ok": False, "rolled_back": True, "error": sync_msg}
+
         ok_restart, msg = self.docker.restart_container(self.container_name)
         if not ok_restart:
             if prev_raw:
                 _atomic_write(self.config_path, prev_raw)
+                try:
+                    self.sync_remote(self.cert_path, parse_config_yml(prev_raw))
+                except Exception:
+                    pass
                 self.docker.restart_container(self.container_name)
             store.add_history("routes", "rollback", f"{action} 重启失败({msg})，已还原 config.yml", ok=False)
             return {"ok": False, "rolled_back": True, "error": msg}
@@ -583,6 +719,10 @@ class RoutesManager:
         if not connected:
             if prev_raw:
                 _atomic_write(self.config_path, prev_raw)
+                try:
+                    self.sync_remote(self.cert_path, parse_config_yml(prev_raw))
+                except Exception:
+                    pass
                 self.docker.restart_container(self.container_name)
             err = f"cloudflared 重载后 {verify_timeout}s 内活跃连接={last_metrics.get('ha_connections', 0)} (<2)"
             store.add_history("routes", "rollback", f"{detail} 失败({err})，已自动还原 config.yml", ok=False)

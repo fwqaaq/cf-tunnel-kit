@@ -125,12 +125,7 @@ curl --noproxy '*' -fsS -o /dev/null -w "GET /app.js -> %{http_code} (%{content_
 if command -v python3 >/dev/null 2>&1; then
   "\$DEPLOY_DIR/cli/cf-opt" routes list
 else
-  docker run --rm --network=host \
-    -v "\$DEPLOY_DIR/cli/cf-opt:/tmp/cf-opt:ro" \
-    -v "\$DEPLOY_DIR/optimizer/state/auth.env:/tmp/auth.env:ro" \
-    -e CF_OPT_AUTH_FILE=/tmp/auth.env \
-    -e "CF_OPT_URL=http://127.0.0.1:${CF_OPT_PORT:-18099}" \
-    --entrypoint python3 cf-optimizer:local /tmp/cf-opt routes list
+  docker exec cf-optimizer cf-opt routes list
 fi
 REMOTE
 

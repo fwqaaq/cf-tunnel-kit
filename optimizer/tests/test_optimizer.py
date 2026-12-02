@@ -19,7 +19,9 @@ from dns_server import PreferredDNSServer, build_dns_response, parse_dns_questio
 from engine import OptimizerEngine
 from routes_mgr import (
     RoutesManager,
+    build_remote_ingress_payload,
     normalize_hostname,
+    parse_argo_cert_token,
     parse_config_yml,
     render_config_yml,
     validate_service_url,
@@ -486,6 +488,73 @@ ingress:
                     ("POST", "/containers/cloudflared/start"),
                 ],
             )
+
+    def test_remote_managed_tunnel_config_sync(self):
+        import base64
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            tok_raw = base64.b64encode(
+                json.dumps({"accountID": "acc123", "apiToken": "tok456", "zoneID": "z789"}).encode("utf-8")
+            ).decode("ascii")
+            cert_path = p / "cert.pem"
+            cert_path.write_text(
+                f"-----BEGIN ARGO TUNNEL TOKEN-----\n{tok_raw}\n-----END ARGO TUNNEL TOKEN-----\n",
+                encoding="utf-8",
+            )
+            parsed_tok = parse_argo_cert_token(cert_path)
+            self.assertEqual(parsed_tok["account_id"], "acc123")
+            self.assertEqual(parsed_tok["api_token"], "tok456")
+
+            sample_parsed = {
+                "routes": [
+                    {"hostname": "app.example.com", "service": "https://127.0.0.1:8443", "no_tls_verify": True, "http_host_header": "app.local"}
+                ]
+            }
+            payload = build_remote_ingress_payload(sample_parsed, {"warp-routing": {"enabled": True}})
+            self.assertTrue(payload["config"]["warp-routing"]["enabled"])
+            self.assertEqual(payload["config"]["ingress"][0]["originRequest"], {"noTLSVerify": True, "httpHostHeader": "app.local"})
+            self.assertEqual(payload["config"]["ingress"][-1], {"service": "http_status:404"})
+
+            (p / "config.yml").write_text(
+                "tunnel: 11111111-1111-1111-1111-111111111111\n"
+                "credentials-file: /etc/cloudflared/11111111-1111-1111-1111-111111111111.json\n\n"
+                "ingress:\n  - hostname: cf-opt.example.com\n    service: http://127.0.0.1:18099\n  - service: http_status:404\n",
+                encoding="utf-8",
+            )
+            store = StateStore(p / "state.json")
+            fake_docker = FakeDocker()
+            sync_calls = []
+
+            mgr_sync_fail = RoutesManager(
+                config_dir=p,
+                base_domain="example.com",
+                docker_client=fake_docker,
+                metrics_reader=lambda _u: {"reachable": True, "ha_connections": 4},
+                validator=lambda _b, _y: (True, "OK"),
+                dns_router=lambda _b, _c, _t, h, ov: (True, "OK"),
+                remote_syncer=lambda _c, cfg: (sync_calls.append(len(cfg.get("routes") or [])) or (False, "api err")),
+            )
+            res_fail = mgr_sync_fail.upsert_route(store, "web", "http://127.0.0.1:8080", bind_dns=False, verify_timeout=2)
+            self.assertFalse(res_fail["ok"])
+            self.assertTrue(res_fail["rolled_back"])
+            self.assertNotIn("web.example.com", mgr_sync_fail.get_hostnames())
+
+            sync_calls.clear()
+            mgr_sync_ok = RoutesManager(
+                config_dir=p,
+                base_domain="example.com",
+                docker_client=fake_docker,
+                metrics_reader=lambda _u: {"reachable": True, "ha_connections": 4},
+                validator=lambda _b, _y: (True, "OK"),
+                dns_router=lambda _b, _c, _t, h, ov: (True, "OK"),
+                remote_syncer=lambda _c, cfg: (sync_calls.append(len(cfg.get("routes") or [])) or (True, "synced")),
+            )
+            res_ok = mgr_sync_ok.upsert_route(store, "web", "http://127.0.0.1:8080", bind_dns=False, verify_timeout=2)
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(sync_calls, [2])
+            self.assertIn("web.example.com", mgr_sync_ok.get_hostnames())
 
 
 if __name__ == "__main__":

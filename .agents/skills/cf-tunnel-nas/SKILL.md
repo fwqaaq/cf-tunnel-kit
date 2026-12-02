@@ -97,21 +97,25 @@ cf-opt routes set <子域名> http://127.0.0.1:<端口>
 - 不要默认传递 `--overwrite-dns`，防止误覆盖已存在的线上业务或 Cloudflare Worker 自定义域名；
 - 仅使用一级子域名（`*.example.com`），避免多级子域名超出免费 Universal SSL 证书覆盖范围；
 - 修改或删除核心保护路由（`cf-opt`、`ssh`）时须显式二次确认（`--yes` 或 `confirm_protected: true`）；
+- 若目标隧道是在 Cloudflare Zero Trust Dashboard 创建的远端受管隧道（`config_src=cloudflare`），且存在 `config/cert.pem`，`routes_mgr.py` 会在修改本地 `config.yml` 时自动通过 Cloudflare API 同步云端 Ingress；
+- 若宿主机未安装 Python 3（如精简 Docker 宿主机），改用 `docker exec cf-optimizer cf-opt ...` 调用已内置的命令行工具；
 - 自签名 HTTPS 源站（如端口 `5667`、`9443`）须加 `--no-tls-verify`；
 - 若运行在 macOS / Windows 的 **Docker Desktop** 模式下反代宿主机服务，目标主机必须填 `host.docker.internal`（原生模式下直接填 `127.0.0.1`）。
 
 ### 2. 国内宽带双段优选与调优
 
-- **回源段（主机 → Tunnel Edge）**：运行 `cf-opt scan tunnel` 扫描全部 40 个节点；若宽带晚高峰对 UDP `7844` QUIC 限速丢包，执行 `cf-opt use-tunnel auto --protocol http2 --ip-version auto`。
+- **回源段（主机 → Tunnel Edge）**：运行 `cf-opt scan tunnel` 扫描全部 40 个节点；若电信 / 联通晚高峰对 UDP `7844` QUIC 限速丢包，执行 `cf-opt use-tunnel auto --protocol http2 --ip-version auto`；若移动宽带因 IPv6 绕路欧洲（`fra` / `ams`）造成 SSH 超时或高抖动，执行 `cf-opt use-tunnel auto --protocol quic --ip-version 4` 锁定美西 IPv4 节点。
 - **访客段（客户端 → Cloudflare Edge）**：运行 `cf-opt scan eyeball` 执行 `CloudflareST` 测速并用真实受管域名做 `HTTP 200` 验活；执行 `cf-opt export clash` 获取直连与优选规则，或在局域网将受管域名 DNS 指向上游 `<LAN_IP>:18053`。
 
 ### 3. 代码变更与增量发布
 
-修改仓库源码或前端静态资源后，运行本地测试并在需要远端部署时执行增量发布：
+修改仓库源码或前端静态资源后，运行本地测试并在需要远端部署时执行增量发布（多主机可用 `DEPLOY_ENV_FILE` 隔离环境文件；受限网桥宿主机可配合 `DOCKER_BUILD_NETWORK=host`）：
 
 ```bash
 python3 -m unittest discover -s optimizer/tests -v
 ./scripts/deploy-nas.sh
+# 或针对独立目标环境文件：
+DEPLOY_ENV_FILE=.deploy.node2.env ./scripts/deploy-nas.sh
 ```
 
 详细 REST API 契约、`cf-opt` 参数说明与配置文件规范见 [api-and-cli.md](./references/api-and-cli.md)；全平台排障与常见避坑手册见 [troubleshooting.md](./references/troubleshooting.md)。

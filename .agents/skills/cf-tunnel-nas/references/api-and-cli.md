@@ -30,15 +30,15 @@
 | `GET /api/routes` | 读取当前 `/etc/cloudflared/config.yml` 解析结果、保护标记与原文 | 无 |
 | `GET /api/services/discover` | 实时扫描 Docker 容器与 `/proc/net/tcp*` 宿主机监听端口并分级 | 无 |
 | `POST /api/routes/probe` | 探测本地或内网目标服务的 TCP 延迟与 HTTP 状态码 | `{"service": "http://127.0.0.1:8080"}` |
-| `POST /api/routes/upsert` | 新增或编辑路由（校验语法、可选绑 DNS、重启验活与自动回滚） | `{"hostname": "app", "service": "http://127.0.0.1:8080", "bind_dns": true, "overwrite_dns": false, "no_tls_verify": false}` |
-| `POST /api/routes/delete` | 移除指定路由并安全重载 `cloudflared`（受保护路由需传 `confirm_protected: true`） | `{"hostname": "app.example.com", "confirm_protected": false}` |
+| `POST /api/routes/upsert` | 新增或编辑路由（校验语法、可选绑 DNS、兼容同步 `config_src=cloudflare` 云端配置、重启验活与自动回滚） | `{"hostname": "app", "service": "http://127.0.0.1:8080", "bind_dns": true, "overwrite_dns": false, "no_tls_verify": false}` |
+| `POST /api/routes/delete` | 移除指定路由并安全重载 `cloudflared`（受保护路由需传 `confirm_protected: true`，云端受管隧道同步清理） | `{"hostname": "app.example.com", "confirm_protected": false}` |
 
 ## `cf-opt` CLI 命令参考
 
-`cli/cf-opt` 支持通过环境变量覆盖连接地址与凭据文件：
+`cli/cf-opt` 支持通过环境变量覆盖连接地址与凭据文件，且已内置打包到 `cf-optimizer` 容器 `/usr/local/bin/cf-opt`（无宿主机 Python 3 时可直接执行 `docker exec cf-optimizer cf-opt ...`）：
 
 - `CF_OPT_URL`：默认 `http://127.0.0.1:18099`。
-- `CF_OPT_AUTH_FILE`：默认自动定位同级目录下的 `optimizer/state/auth.env`。
+- `CF_OPT_AUTH_FILE`：宿主机默认自动定位同级目录 `optimizer/state/auth.env`，容器内默认 `/data/auth.env`。
 - `CF_OPT_TOKEN`：直接指定 Bearer Token（优先级高于文件）。
 
 常用子命令（Windows 下使用 `cf-opt.cmd`）：

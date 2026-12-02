@@ -194,14 +194,17 @@ cf-opt status
 
 ### 开发机增量同步发布
 
-若在本地电脑维护代码或前端样式并发布到远端 NAS，复制 `.deploy.env.example` 为 `.deploy.env`（已被 `.gitignore` 排除，不会提交入库），填入 SSH 目标后直接执行：
+若在本地电脑维护代码或前端样式并发布到远端 NAS，复制 `.deploy.env.example` 为 `.deploy.env`（或 `.deploy.<目标>.env`，全部 `.deploy*.env` 均已被 `.gitignore` 排除，不会提交入库），填入 SSH 目标后直接执行：
 
 ```bash
 cp .deploy.env.example .deploy.env
 ./scripts/deploy-nas.sh
+
+# 管理多台设备时可指定独立环境文件：
+DEPLOY_ENV_FILE=.deploy.node2.env ./scripts/deploy-nas.sh
 ```
 
-发布脚本会先在本地运行全量单元测试，通过后仅增量同步代码与编排文件（严格跳过远端的 `config/` 证书路由、`optimizer/state/` 密码状态以及二进制目录），在远端容器内复跑单元测试后平滑更新容器。
+发布脚本会先在本地运行全量单元测试，通过后仅增量同步代码与编排文件（严格跳过远端的 `config/` 证书路由、`optimizer/state/` 密码状态以及二进制目录），若目标机缺失 `cloudflared:local` 会自动构建，在远端容器内复跑单元测试后平滑更新容器。若远端宿主机 `dockerd` 禁用了网桥 `iptables`（例如 Android chroot 环境），可在对应 `.deploy*.env` 中设置 `DOCKER_BUILD_NETWORK=host` 启用宿主机网络构建。
 
 ### 环境变量与机密配置
 
@@ -215,6 +218,7 @@ cp .deploy.env.example .deploy.env
 | `CF_OPT_DOCKER_GID` | `.env` / `.deploy.env` | 是 | 宿主机 `docker` 用户组 GID，供 `cf-optimizer` 访问 `/var/run/docker.sock` |
 | `CF_OPT_PROTECTED_HOSTS` | `.env` / `.deploy.env` | 否 | 逗号分隔的核心保护域名列表，默认保护 `cf-opt` 与 `ssh` 子域名 |
 | `CF_OPT_PORT` / `CF_OPT_DNS_PORT` | `.env` / `.deploy.env` | 否 | Web 控制台端口（默认 `18099`）与内置 UDP DNS 端口（默认 `18053`） |
+| `DOCKER_BUILD_NETWORK` | `.deploy.env` | 否 | 可选 Docker 构建网络模式（例如无网桥宿主机填 `host`） |
 | `CF_OPT_PASSWORD` | `optimizer/state/auth.env` | 是 | Web 控制台登录密码，由初始化脚本自动生成高熵随机字符串 |
 | `CF_OPT_TOKEN` | `optimizer/state/auth.env` | 是 | CLI 与自动化调用 `/api/*` 使用的 Bearer Token |
 | `CF_OPT_COOKIE_SECRET` | `optimizer/state/auth.env` | 是 | Web 登录态 `HttpOnly` Cookie 的 HMAC-SHA256 签名密钥 |
@@ -236,7 +240,7 @@ cp .deploy.env.example .deploy.env
 
 ### CLI 命令行速查
 
-`cli/cf-opt` 已软链至 `~/.local/bin/cf-opt`，与 Web 面板共享同一套后端接口与回滚保护机制：
+`cli/cf-opt` 已软链至 `~/.local/bin/cf-opt`，且已内置打包进 `cf-optimizer` 容器镜像（`/usr/local/bin/cf-opt`）。若宿主机未安装 Python 3（如精简容器宿主机），可直接通过 `docker exec cf-optimizer cf-opt status` 调用，与 Web 面板共享同一套后端接口与回滚保护机制：
 
 | 命令 | 功能说明 |
 | --- | --- |
@@ -325,6 +329,10 @@ Host nas-cf
 
 3. 终端执行 `ssh nas-cf` 即可免密登录；在 VS Code 中安装官方 **Remote - SSH** 扩展并连接 `nas-cf` 即可打开远程工作区（`ServerAliveInterval 30` 可防止 Cloudflare WebSocket 空闲超时断连）。建议同时在 Cloudflare Zero Trust 控制台中为 `ssh.example.com` 添加免费邮箱 OTP（One-Time Password，一次性密码）访问策略。
 
+> [!TIP]
+> 若本机终端环境导出有 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量，建议在 `~/.ssh/config` 的 `ProxyCommand` 前显式剥离代理变量，避免 `cloudflared access ssh` 走本地 HTTP 代理引发握手超时：
+> `ProxyCommand env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY /opt/homebrew/bin/cloudflared access ssh --hostname %h`
+
 ## 项目结构与模块职责
 
 ### 目录结构
@@ -372,11 +380,11 @@ cf-tunnel-kit/
 | `optimizer/app/tunnel_scanner.py` | 并发探测 `region1` 与 `region2` 共 40 个回源节点延迟丢包、解析 Prometheus 指标并执行防抖切换判定 |
 | `optimizer/app/tunnel_mgr.py` | 白名单校验生成 `edge.env`，通过运行时控制器平滑重启及 15 s 指标与公网探活失败自动回滚 |
 | `optimizer/app/eyeball_scanner.py` | 调用 `CloudflareSpeedTest` 扫描全网 IP 段，并发对目标域名做真实 `HTTP 200` 与机房代码验活 |
-| `optimizer/app/routes_mgr.py` | 无依赖解析与渲染 `config.yml`、本地端口测通、调用 `ingress validate` 与 `route dns` 及路由级回滚保护 |
+| `optimizer/app/routes_mgr.py` | 无依赖解析与渲染 `config.yml`、本地端口测通、调用 `ingress validate` 与 `route dns`、兼容同步 Dashboard 云端受管隧道（`config_src=cloudflare`）及路由级回滚保护 |
 | `optimizer/app/service_discovery.py` | 跨平台自动发现本地服务（Docker + Linux `/proc` / macOS `lsof` / Windows `netstat`），智能分级并关联域名 |
 | `optimizer/app/dns_server.py` | 基于标准库实现的 RFC 1035 轻量 UDP DNS 服务器，支持受管域名动态热同步与非受管域名上游转发 |
 | `optimizer/app/dns_sync.py` | 可插拔外部 DNS Webhook 回调模块，预留双域名 Cloudflare for SaaS 自动化对接能力 |
-| `optimizer/app/docker_api.py` | 基于 Unix Domain Socket 的零依赖 Docker Engine HTTP 客户端，支持容器查询与重启 |
+| `optimizer/app/docker_api.py` | 基于 Unix Domain Socket 的零依赖 Docker Engine HTTP 客户端，支持容器查询与带 `kill` 回退的快速重启 |
 | `optimizer/app/web.py` | 多线程 HTTP 服务端，统一托管前端静态资源与全部受鉴权保护的 `/api/*` 接口 |
 
 ## 本地开发与测试
@@ -410,9 +418,12 @@ echo "AllowTcpForwarding yes" | sudo tee /etc/ssh/sshd_config.d/00-allow-vscode.
 sudo sshd -t && sudo systemctl restart ssh
 ```
 
-### 国内家庭宽带环境下回源协议选 QUIC 还是 HTTP/2
+### 国内家庭宽带环境下回源协议与 IP 栈选择策略
 
-默认 `auto` 会优先尝试基于 UDP `7844` 的 QUIC（Quick UDP Internet Connections，快速用户数据报协议互联网连接）。部分家庭宽带在晚高峰会对跨境 UDP 流量施加严格限速或丢包，表现为活跃连接跌落至 `4/4` 以下或网页首字节时间大幅波动。此时在控制台顶部右侧卡片一键切换为基于 TCP `7844` 的 `http2`，即可获得更稳定的吞吐表现。
+默认 `auto` 会优先尝试基于 UDP `7844` 的 QUIC（Quick UDP Internet Connections，快速用户数据报协议互联网连接）并混合扫描 IPv4 与 IPv6 边缘节点，通常按两类常见运营商表现选择锁定策略：
+
+- **电信 / 联通晚高峰对 UDP 限速丢包**：表现为活跃连接跌落至 `4/4` 以下或网页首字节时间波动，可在控制台切换为 `http2`（TCP `7844`）获得更稳定的吞吐表现。
+- **移动宽带 IPv6 绕路欧洲机房导致卡顿或 SSH 超时**：部分移动宽带下 `2606:4700:*` IPv6 Anycast 会路由至法兰克福（`fra`）等欧洲节点，高 RTT 叠加 TCP 队头阻塞易导致 `ssh` 握手超时。此时建议锁定 **QUIC + 纯 IPv4**（`cf-opt use-tunnel auto --protocol quic --ip-version 4`），使回源连接稳定落在美西（`lax` / `sjc`）节点。
 
 ### 能否通过同一域名加不同端口号访问多个 NAS 内置服务
 
