@@ -28,12 +28,62 @@
       </div>
     </div>
     <div class="row">
-      <button onclick="loadStatus(true)">刷新状态</button>
-      <button class="primary" id="btnScanAll" onclick="triggerScan('all')">全链路立即测速</button>
+      <span id="singleNodeHeaderActions" class="row">
+        <button onclick="loadStatus(true)">刷新状态</button>
+        <button class="primary" id="btnScanAll" onclick="triggerScan('all')">全链路立即测速</button>
+      </span>
       <button onclick="logout()">退出</button>
     </div>
   </header>
 
+  <!-- Hub 多节点切换栏（仅 hub_enabled 时显示） -->
+  <nav id="hubNavBar" class="hub-nav hidden" aria-label="多节点切换">
+    <div class="hub-nav-left">
+      <button id="navOverviewBtn" class="node-pill" type="button" onclick="switchNode(null)">
+        <span class="dot"></span>
+        <span>🌐 全局总览</span>
+      </button>
+      <div id="hubNodePills" class="hub-pills"></div>
+    </div>
+    <div class="hub-nav-actions">
+      <button id="btnHubRefresh" class="sm" type="button" onclick="loadHubOverview(true)">↻ 刷新总览</button>
+      <button id="btnHubScanAll" class="sm primary" type="button" onclick="hubScanAll()">⚡ 一键全节点测速</button>
+      <button id="btnHubManage" class="sm" type="button" onclick="openNodeModal()">⚙ 节点管理</button>
+    </div>
+  </nav>
+
+  <!-- Hub 全局总览大盘 -->
+  <section id="hubOverviewView" class="hidden">
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-h">
+        <span class="card-title">多节点全局总览</span>
+        <div class="row">
+          <span id="hubOverviewUpdated" class="sub">尚未同步</span>
+          <button class="sm" type="button" onclick="openNodeModal()">+ 新增节点</button>
+        </div>
+      </div>
+      <div id="hubStatsGrid" class="hub-stats-grid"></div>
+    </div>
+    <div id="hubNodeGrid" class="overview-grid"></div>
+  </section>
+
+  <!-- 当前节点上下文横幅 -->
+  <div id="activeNodeBanner" class="node-banner hidden">
+    <div class="node-banner-info">
+      <span id="bannerDot" class="dot"></span>
+      <strong id="bannerNodeName">-</strong>
+      <span id="bannerNodeMeta" class="sub">-</span>
+      <span id="bannerVersionWarn" class="badge warn hidden">版本提示</span>
+    </div>
+    <div class="node-banner-actions">
+      <a id="bannerNodeUrl" class="sub hidden" target="_blank" rel="noopener noreferrer">打开节点直连 ↗</a>
+      <button class="sm" type="button" onclick="openNodeModal(CURRENT_NODE)">⚙ 编辑节点</button>
+      <button class="sm" type="button" onclick="switchNode(null)">← 返回全局总览</button>
+    </div>
+  </div>
+
+  <!-- 单节点详细控制台（单机模式默认显示；Hub 模式选中节点时显示） -->
+  <div id="nodeDetailView">
   <div class="grid2">
     <!-- Eyeball Card -->
     <div class="card">
@@ -263,6 +313,94 @@
     </div>
     <div class="card-title" style="margin:12px 0 8px">最近切换与回滚审计日志</div>
     <div id="historyList"></div>
+  </div>
+  </div><!-- /#nodeDetailView -->
+</div>
+
+<!-- 节点管理模态框 -->
+<div id="nodeManageModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeNodeModal()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="nodeModalTitle">
+    <div class="modal-header">
+      <div class="row">
+        <strong id="nodeModalTitle" style="font-size:15px">⚙ Hub 节点管理</strong>
+        <button class="sm primary" type="button" onclick="resetNodeForm()">+ 新增节点</button>
+      </div>
+      <button class="sm" type="button" onclick="closeNodeModal()">✕ 关闭</button>
+    </div>
+    <div class="modal-grid">
+      <div class="modal-sidebar">
+        <div class="sub" style="margin-bottom:8px">已注册节点</div>
+        <div id="modalNodeList" class="modal-node-list"></div>
+      </div>
+      <div class="modal-body">
+        <form id="nodeEditForm" onsubmit="event.preventDefault(); saveHubNode();">
+          <div class="card-h" style="margin-bottom:10px">
+            <span id="nodeFormTitle" class="card-title">新增节点</span>
+            <span id="nodeFormModeBadge" class="badge">NEW</span>
+          </div>
+          <div class="form-grid" style="margin-bottom:10px">
+            <div>
+              <label>节点 ID（唯一标识，字母/数字/_/-）</label>
+              <input id="nodeIdInput" type="text" placeholder="例如 nas / mi10 / win-pc" required>
+            </div>
+            <div>
+              <label>显示名称</label>
+              <input id="nodeNameInput" type="text" placeholder="例如 家里 NAS">
+            </div>
+            <div>
+              <label>运行模式</label>
+              <select id="nodeModeInput" onchange="onNodeModeChange()">
+                <option value="remote">remote（远端 Agent，HMAC 代理）</option>
+                <option value="local">local（Hub 本机进程直调）</option>
+              </select>
+            </div>
+            <div>
+              <label>公网管理 URL</label>
+              <input id="nodeUrlInput" type="text" placeholder="https://cf-opt-nas.example.com">
+            </div>
+          </div>
+          <div style="margin-bottom:10px">
+            <label>Hub Secret（对应节点 CF_OPT_HUB_SECRET）</label>
+            <input id="nodeSecretInput" type="password" placeholder="粘贴节点 auth.env 中的 CF_OPT_HUB_SECRET">
+            <div id="nodeSecretHint" class="sub" style="margin-top:4px"></div>
+          </div>
+          <div style="margin-bottom:10px">
+            <label>受保护管理域名（逗号分隔，用于跨节点防抢占校验）</label>
+            <input id="nodeMgmtHostsInput" type="text" placeholder="例如 cf-opt-nas.example.com, ssh-nas.example.com">
+          </div>
+          <details style="margin-bottom:10px">
+            <summary>Cloudflare Access Service Token（可选）</summary>
+            <div class="form-grid" style="margin-top:8px">
+              <div>
+                <label>CF-Access-Client-Id</label>
+                <input id="nodeCfIdInput" type="text" placeholder="可选">
+              </div>
+              <div>
+                <label>CF-Access-Client-Secret</label>
+                <input id="nodeCfSecretInput" type="password" placeholder="可选（编辑留空则保留）">
+              </div>
+            </div>
+          </details>
+          <div class="row" style="margin-bottom:12px">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin:0">
+              <input id="nodeEnabledInput" type="checkbox" checked>
+              <span>启用该节点后台轮询与代理控制</span>
+            </label>
+          </div>
+          <div id="nodeTestResult" class="test-result hidden"></div>
+          <div class="modal-footer">
+            <div class="row">
+              <button id="btnTestNode" class="sm" type="button" onclick="testHubNode()">🔌 测试连接</button>
+              <button id="btnSaveNode" class="primary" type="submit">💾 保存节点</button>
+            </div>
+            <div class="row">
+              <button id="btnDeleteNode" class="sm warn hidden" type="button" onclick="deleteHubNode()">🗑 删除节点</button>
+              <button class="sm" type="button" onclick="closeNodeModal()">取消</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
   </div>
 </div>
 

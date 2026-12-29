@@ -547,6 +547,46 @@ class HubUnitTests(unittest.TestCase):
         self.assertIn("104.16.1.1", tbl)
         self.assertIn("node offline", tbl)
 
+    def test_p3_hub_web_assets_and_hooks(self):
+        html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+        css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")
+
+        # Hub UI containers exist and are hidden by default for single-node mode
+        for marker in (
+            'id="hubNavBar" class="hub-nav hidden"',
+            'id="hubOverviewView" class="hidden"',
+            'id="activeNodeBanner" class="node-banner hidden"',
+            'id="nodeDetailView"',
+            'id="nodeManageModal" class="modal-backdrop hidden"',
+        ):
+            self.assertIn(marker, html)
+
+        # P3 JS functions & async op polling hooks
+        for marker in (
+            "function resolveApiUrl(",
+            "async function switchNode(",
+            "async function callMutatingApiWithOp(",
+            "SWITCH_SEQ",
+            "AbortController",
+            "loadHubOverview",
+            "openNodeModal",
+            "testHubNode",
+        ):
+            self.assertIn(marker, js)
+
+        # P3 CSS classes & mobile breakpoint
+        for marker in (
+            ".hub-nav",
+            ".node-pill",
+            ".overview-grid",
+            ".node-card",
+            ".node-banner",
+            ".modal-backdrop",
+            "@media (max-width:720px)",
+        ):
+            self.assertIn(marker, css)
+
 
 if __name__ == "__main__":
     unittest.main()
