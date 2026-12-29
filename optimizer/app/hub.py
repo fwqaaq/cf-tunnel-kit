@@ -356,6 +356,7 @@ class HubProxyClient:
             actor=actor,
         )
         headers["Connection"] = "close"
+        headers.setdefault("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36 cf-opt-hub/1.2")
         if method.upper() in ("POST", "PUT", "PATCH"):
             headers["Content-Type"] = "application/json; charset=utf-8"
 
