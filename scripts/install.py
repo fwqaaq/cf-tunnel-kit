@@ -270,8 +270,11 @@ def write_project_env(
     mgmt_host: str = "",
     hub_url: str = "",
     node_id: str = "",
+    preserve_existing: bool = False,
 ) -> Path:
     env_path = ROOT_DIR / ".env"
+    existing = load_env_file(env_path) if (preserve_existing and env_path.exists()) else {}
+
     uid = os.getuid() if hasattr(os, "getuid") else 1000
     gid = os.getgid() if hasattr(os, "getgid") else 1000
     docker_gid = gid
@@ -288,25 +291,55 @@ def write_project_env(
     if os_name != "windows":
         protected.append(f"ssh.{domain}")
 
-    lines = [
-        f"CF_OPT_RUNTIME={runtime_mode}",
-        f"CF_OPT_DESKTOP_MODE={'1' if (runtime_mode == 'docker' and os_name != 'linux') else '0'}",
-        f"CF_OPT_UID={uid}",
-        f"CF_OPT_GID={gid}",
-        f"CF_OPT_DOCKER_GID={docker_gid}",
-        f"CF_OPT_BASE_DOMAIN={domain}",
-        f"CF_OPT_TUNNEL_NAME={tunnel_name}",
-        f"CF_OPT_VERIFY_HOST={verify_host}",
-        f"CF_OPT_MANAGED_HOSTS={','.join(managed_hosts)}",
-        f"CF_OPT_PROTECTED_HOSTS={','.join(protected)}",
-        f"CF_OPT_LAN_IP={lan_ip}",
-        f"CF_OPT_PORT={port}",
-        f"CF_OPT_DNS_PORT={dns_port}",
+    def _merge_csv(old_val: str, new_items: List[str]) -> List[str]:
+        out: List[str] = []
+        for item in [x.strip() for x in (old_val or "").split(",") if x.strip()] + list(new_items):
+            val = item.strip()
+            if val and val not in out:
+                out.append(val)
+        return out
+
+    eff_runtime = existing.get("CF_OPT_RUNTIME", "").strip() or runtime_mode
+    eff_desktop = existing.get("CF_OPT_DESKTOP_MODE", "").strip() or (
+        "1" if (eff_runtime == "docker" and os_name != "linux") else "0"
+    )
+    eff_domain = existing.get("CF_OPT_BASE_DOMAIN", "").strip() or domain
+    eff_tunnel = existing.get("CF_OPT_TUNNEL_NAME", "").strip() or tunnel_name
+    eff_verify = existing.get("CF_OPT_VERIFY_HOST", "").strip() or verify_host
+    eff_lan = existing.get("CF_OPT_LAN_IP", "").strip() or lan_ip
+    eff_port = existing.get("CF_OPT_PORT", "").strip() or str(port)
+    eff_dns_port = existing.get("CF_OPT_DNS_PORT", "").strip() or str(dns_port)
+    eff_managed = _merge_csv(existing.get("CF_OPT_MANAGED_HOSTS", ""), managed_hosts)
+    eff_protected = _merge_csv(existing.get("CF_OPT_PROTECTED_HOSTS", ""), protected)
+    eff_hub_url = hub_url.strip().rstrip("/") or existing.get("CF_OPT_HUB_URL", "").strip().rstrip("/")
+    eff_node_id = node_id.strip() or existing.get("CF_OPT_NODE_ID", "").strip()
+
+    kv_pairs: List[Tuple[str, str]] = [
+        ("CF_OPT_RUNTIME", existing.get("CF_OPT_RUNTIME", "").strip() or eff_runtime),
+        ("CF_OPT_DESKTOP_MODE", eff_desktop),
+        ("CF_OPT_UID", existing.get("CF_OPT_UID", "").strip() or str(uid)),
+        ("CF_OPT_GID", existing.get("CF_OPT_GID", "").strip() or str(gid)),
+        ("CF_OPT_DOCKER_GID", existing.get("CF_OPT_DOCKER_GID", "").strip() or str(docker_gid)),
+        ("CF_OPT_BASE_DOMAIN", eff_domain),
+        ("CF_OPT_TUNNEL_NAME", eff_tunnel),
+        ("CF_OPT_VERIFY_HOST", eff_verify),
+        ("CF_OPT_MANAGED_HOSTS", ",".join(eff_managed)),
+        ("CF_OPT_PROTECTED_HOSTS", ",".join(eff_protected)),
+        ("CF_OPT_LAN_IP", eff_lan),
+        ("CF_OPT_PORT", eff_port),
+        ("CF_OPT_DNS_PORT", eff_dns_port),
     ]
-    if hub_url.strip():
-        lines.append(f"CF_OPT_HUB_URL={hub_url.strip().rstrip('/')}")
-    if node_id.strip():
-        lines.append(f"CF_OPT_NODE_ID={node_id.strip()}")
+    if eff_hub_url:
+        kv_pairs.append(("CF_OPT_HUB_URL", eff_hub_url))
+    if eff_node_id:
+        kv_pairs.append(("CF_OPT_NODE_ID", eff_node_id))
+
+    known_keys = {k for k, _ in kv_pairs}
+    for k, v in existing.items():
+        if k not in known_keys and v:
+            kv_pairs.append((k, v))
+
+    lines = [f"{k}={v}" for k, v in kv_pairs]
     env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     if os.name != "nt":
         env_path.chmod(0o600)
@@ -659,42 +692,54 @@ def main() -> None:
     parser.add_argument("--proxy", default="", help="下载二进制时使用的可选 HTTP 代理，如 http://127.0.0.1:7890")
     parser.add_argument("--install-service", action="store_true", help="注册开机/登录自启并后台启动")
     parser.add_argument("--non-interactive", action="store_true", help="非交互模式（缺少必填参数时直接报错而非询问）")
+    parser.add_argument("--preserve-existing", action="store_true", help="幂等模式：保留已有 .env、二进制与路由配置，仅补齐 Hub 参数并确保服务运行")
     args = parser.parse_args()
+
+    existing_env = load_env_file(ROOT_DIR / ".env") if (args.preserve_existing and (ROOT_DIR / ".env").exists()) else {}
 
     os_name, arch = detect_platform()
     runtime_mode = args.mode
     if runtime_mode == "auto":
-        if os_name == "linux" and shutil.which("docker"):
+        if existing_env.get("CF_OPT_RUNTIME") in ("docker", "native"):
+            runtime_mode = existing_env["CF_OPT_RUNTIME"]
+        elif os_name == "linux" and shutil.which("docker"):
             runtime_mode = "docker"
         else:
             runtime_mode = "native"
 
     print(f"==> 检测到平台: {os_name}/{arch} | 选择运行模式: {runtime_mode}")
 
+    assets = resolve_release_assets(os_name, arch)
+    cfd_bin = ROOT_DIR / "build" / assets["cloudflared_exe"]
+    has_cfst = any((ROOT_DIR / "optimizer" / "bin").rglob(assets["cfst_exe"])) if (ROOT_DIR / "optimizer" / "bin").exists() else False
+
     if args.step in ("all", "fetch"):
-        cfd_bin, _ = fetch_binaries(os_name, arch, proxy_url=args.proxy)
+        if args.preserve_existing and cfd_bin.exists() and has_cfst:
+            print(f"==> 已存在二进制文件，跳过重复下载: {cfd_bin}")
+        else:
+            cfd_bin, _ = fetch_binaries(os_name, arch, proxy_url=args.proxy)
         if args.step == "fetch":
             return
     else:
-        assets = resolve_release_assets(os_name, arch)
-        cfd_bin = ROOT_DIR / "build" / assets["cloudflared_exe"]
-        if not cfd_bin.exists():
+        if not cfd_bin.exists() or (args.preserve_existing and not has_cfst):
             cfd_bin, _ = fetch_binaries(os_name, arch, proxy_url=args.proxy)
 
     if args.step == "login":
         run_tunnel_login(cfd_bin, ROOT_DIR / "config")
         return
 
-    domain = args.domain.strip().lower()
+    domain = args.domain.strip().lower() or existing_env.get("CF_OPT_BASE_DOMAIN", "").strip().lower()
     if not domain and not args.non_interactive:
         domain = input("请输入已托管在 Cloudflare 的主域名 (例如 example.com): ").strip().lower()
     if not domain:
         raise SystemExit("ERROR: 请通过 --domain 指定托管在 Cloudflare 的主域名")
 
     default_tunnel = f"{os_name}-tunnel" if os_name != "linux" else "nas-tunnel"
-    tunnel_name = args.tunnel.strip() or default_tunnel
+    tunnel_name = args.tunnel.strip() or existing_env.get("CF_OPT_TUNNEL_NAME", "").strip() or default_tunnel
     mgmt_host = resolve_mgmt_host(os_name, domain, args.mgmt_sub)
-    lan_ip = args.lan_ip.strip() or detect_lan_ip()
+    lan_ip = args.lan_ip.strip() or existing_env.get("CF_OPT_LAN_IP", "").strip() or detect_lan_ip()
+    eff_port = int(existing_env.get("CF_OPT_PORT", str(args.port)) or args.port) if args.preserve_existing else args.port
+    eff_dns_port = int(existing_env.get("CF_OPT_DNS_PORT", str(args.dns_port)) or args.dns_port) if args.preserve_existing else args.dns_port
 
     svc_host = "host.docker.internal" if (runtime_mode == "docker" and os_name != "linux") else "127.0.0.1"
     routes: List[Tuple[str, str]] = []
@@ -709,13 +754,13 @@ def main() -> None:
     else:
         if os_name == "linux":
             routes.append((f"nas.{domain}", f"http://{svc_host}:{args.nas_port}"))
-        routes.append((mgmt_host, f"http://127.0.0.1:{args.port}"))
+        routes.append((mgmt_host, f"http://127.0.0.1:{eff_port}"))
         if os_name != "windows":
             routes.append((f"ssh.{domain}", f"ssh://{svc_host}:22"))
 
     # Ensure management subdomain is always routed
     if not any(h == mgmt_host for h, _ in routes):
-        routes.append((mgmt_host, f"http://127.0.0.1:{args.port}"))
+        routes.append((mgmt_host, f"http://127.0.0.1:{eff_port}"))
 
     verify_host = routes[0][0]
     managed_hosts = [h for h, _ in routes]
@@ -728,12 +773,13 @@ def main() -> None:
         tunnel_name=tunnel_name,
         verify_host=verify_host,
         lan_ip=lan_ip,
-        port=args.port,
-        dns_port=args.dns_port,
+        port=eff_port,
+        dns_port=eff_dns_port,
         managed_hosts=managed_hosts,
         mgmt_host=mgmt_host,
         hub_url=args.hub_url,
         node_id=args.node_id,
+        preserve_existing=args.preserve_existing,
     )
 
     if args.step == "all":
@@ -759,7 +805,7 @@ def main() -> None:
             env_map = load_env_file(ROOT_DIR / ".env")
             service_msg = install_native_service(os_name, env_map, auth_file)
 
-        if wait_healthz(args.port, timeout=20):
+        if wait_healthz(eff_port, timeout=20):
             print("==> 健康探活 /healthz 返回 200 OK")
         else:
             print("==> 提示：服务正在后台拉起，若 10 秒后仍未就绪请检查日志", file=sys.stderr)
@@ -775,7 +821,7 @@ def main() -> None:
             tunnel_name=tunnel_name,
             domain=domain,
             mgmt_host=mgmt_host,
-            port=args.port,
+            port=eff_port,
             pwd=pwd,
             auth_file=auth_file,
             hub_secret=hub_secret,

@@ -3,8 +3,10 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -900,6 +902,198 @@ class HubUnitTests(unittest.TestCase):
         self.assertIn("CF_OPT_HUB_URL=https://cf-opt-oracle.fwqaaq.com", summary)
         self.assertIn("CF_OPT_NODE_ID=win", summary)
         self.assertIn("POST /api/hub/heartbeat", summary)
+
+    def test_join_hub_sh_cli_dry_run_and_validation(self):
+        sh_path = SCRIPTS_DIR / "join-hub.sh"
+        self.assertTrue(sh_path.exists())
+        self.assertTrue(os.access(sh_path, os.X_OK), "scripts/join-hub.sh must be executable")
+
+        syntax = subprocess.run(["sh", "-n", str(sh_path)], capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        help_res = subprocess.run(["sh", str(sh_path), "--help"], capture_output=True, text=True)
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        for flag in ("--hub", "--node-id", "--name", "--domain", "--base-domain", "--dry-run"):
+            self.assertIn(flag, help_res.stdout)
+
+        # Dry-run in isolated repo copy with existing .env & auth.env (idempotency check)
+        with tempfile.TemporaryDirectory() as td:
+            repo_root = Path(td)
+            (repo_root / "scripts").mkdir(parents=True)
+            (repo_root / "optimizer" / "state").mkdir(parents=True)
+            iso_sh = repo_root / "scripts" / "join-hub.sh"
+            shutil.copy2(sh_path, iso_sh)
+            env_file = repo_root / ".env"
+            auth_file = repo_root / "optimizer" / "state" / "auth.env"
+            env_file.write_text("CF_OPT_RUNTIME=native\nCF_OPT_BASE_DOMAIN=fwqaaq.com\n", encoding="utf-8")
+            auth_file.write_text("CF_OPT_PASSWORD=pw\nCF_OPT_TOKEN=tk\nCF_OPT_COOKIE_SECRET=cs\nCF_OPT_HUB_SECRET=deadbeef1234\n", encoding="utf-8")
+
+            dry_res = subprocess.run(
+                [
+                    "sh",
+                    str(iso_sh),
+                    "--hub",
+                    "https://cf-opt-oracle.fwqaaq.com",
+                    "--node-id",
+                    "mac",
+                    "--name",
+                    "Mac Mini",
+                    "--domain",
+                    "cf-opt-mac.fwqaaq.com",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(dry_res.returncode, 0, dry_res.stdout + dry_res.stderr)
+            self.assertIn("curl -fsS -X POST", dry_res.stdout)
+            lines = [ln.strip() for ln in dry_res.stdout.splitlines() if ln.strip()]
+            summary = json.loads(lines[-1])
+            self.assertTrue(summary["ok"])
+            self.assertTrue(summary["dry_run"])
+            self.assertEqual(summary["node_id"], "mac")
+            self.assertEqual(summary["hub_url"], "https://cf-opt-oracle.fwqaaq.com")
+            self.assertEqual(summary["public_url"], "https://cf-opt-mac.fwqaaq.com")
+            node = summary["node"]
+            self.assertEqual(node["id"], "mac")
+            self.assertEqual(node["name"], "Mac Mini")
+            self.assertEqual(node["mode"], "remote")
+            self.assertEqual(node["public_url"], "https://cf-opt-mac.fwqaaq.com")
+            self.assertEqual(node["secret"], "deadbeef1234")
+            self.assertEqual(node["management_hosts"], ["cf-opt-mac.fwqaaq.com"])
+            self.assertEqual(env_file.read_text(encoding="utf-8"), "CF_OPT_RUNTIME=native\nCF_OPT_BASE_DOMAIN=fwqaaq.com\n")
+
+        # Invalid arguments return non-zero
+        bad_id = subprocess.run(
+            ["sh", str(sh_path), "--node-id", "bad id!", "--domain", "cf-opt-bad.fwqaaq.com", "--dry-run"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(bad_id.returncode, 0)
+
+        bad_hub = subprocess.run(
+            ["sh", str(sh_path), "--hub", "ftp://bad.example.com", "--node-id", "n1", "--domain", "cf-opt-n1.fwqaaq.com", "--dry-run"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(bad_hub.returncode, 0)
+
+    def test_join_hub_ps1_contract(self):
+        ps1_path = SCRIPTS_DIR / "join-hub.ps1"
+        self.assertTrue(ps1_path.exists())
+        ps1 = ps1_path.read_text(encoding="utf-8")
+        for token in (
+            "--hub",
+            "--node-id",
+            "--name",
+            "--domain",
+            "--base-domain",
+            "--mode",
+            "--tunnel",
+            "--port",
+            "--dns-port",
+            "--lan-ip",
+            "--proxy",
+            "--no-service",
+            "--dry-run",
+            "--help",
+            "--preserve-existing",
+            "CF_OPT_HUB_SECRET",
+            "ConvertTo-Json",
+            "/api/hub/nodes/upsert",
+        ):
+            self.assertIn(token, ps1)
+
+    def test_web_join_guide_and_import_parser(self):
+        html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+        css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")
+
+        for marker in (
+            'id="nodeJoinGuide"',
+            'id="joinCmdUnix"',
+            'id="joinCmdWin"',
+            'id="nodeJsonImportInput"',
+            'id="btnImportNodeJson"',
+            'id="nodeJsonImportStatus"',
+            "copyJoinCommand('unix')",
+            "copyJoinCommand('win')",
+            "importNodeJsonFromInput()",
+        ):
+            self.assertIn(marker, html)
+
+        for marker in (
+            "function getHubOrigin()",
+            "function buildJoinCommands(",
+            "function renderJoinGuideCommands()",
+            "function copyJoinCommand(",
+            "function parseNodeImportJson(",
+            "function importNodeJsonFromInput()",
+        ):
+            self.assertIn(marker, js)
+
+        for marker in (
+            ".join-guide",
+            ".join-cmd-grid",
+            ".join-import-box",
+        ):
+            self.assertIn(marker, css)
+
+        # If node is available, execute parseNodeImportJson & buildJoinCommands directly
+        node_bin = shutil.which("node")
+        if node_bin:
+            probe_js = f"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync({json.dumps(str(WEB_DIR / "app.js"))}, 'utf8');
+const ctx = {{
+  window: {{ location: {{ origin: 'https://cf-opt-oracle.fwqaaq.com' }}, addEventListener: () => {{}} }},
+  document: {{
+    getElementById: () => ({{ classList: {{ add(){{}}, remove(){{}}, toggle(){{}} }}, addEventListener(){{}}, style: {{}} }}),
+    querySelectorAll: () => [],
+  }},
+  navigator: {{}},
+  fetch: async () => ({{ json: async () => ({{ authenticated: false }}) }}),
+  URL,
+  AbortController,
+  encodeURIComponent,
+  decodeURIComponent,
+  setTimeout,
+  clearTimeout,
+}};
+vm.runInNewContext(code, ctx);
+const cmds = ctx.buildJoinCommands('https://cf-opt-oracle.fwqaaq.com/');
+if (!cmds.unix.includes('--hub https://cf-opt-oracle.fwqaaq.com')) throw new Error('bad unix cmd');
+if (!cmds.win.includes('join-hub.ps1 --hub https://cf-opt-oracle.fwqaaq.com')) throw new Error('bad win cmd');
+const n1 = ctx.parseNodeImportJson('```json\\n{{"id":"win","name":"Windows PC","mode":"remote","public_url":"https://cf-opt-win.fwqaaq.com/","secret":"sec1","management_hosts":["cf-opt-win.fwqaaq.com"]}}\\n```');
+if (n1.id !== 'win' || n1.public_url !== 'https://cf-opt-win.fwqaaq.com' || n1.secret !== 'sec1') throw new Error('bad n1');
+const n2 = ctx.parseNodeImportJson(JSON.stringify({{ ok: true, node: {{ node_id: 'mac', public_url: 'https://cf-opt-mac.fwqaaq.com' }} }}));
+if (n2.id !== 'mac' || n2.management_hosts[0] !== 'cf-opt-mac.fwqaaq.com') throw new Error('bad n2');
+let threw = false;
+try {{ ctx.parseNodeImportJson('{{"id":"bad id","public_url":"https://x.com"}}'); }} catch (_) {{ threw = true; }}
+if (!threw) throw new Error('expected invalid id error');
+console.log('NODE_OK');
+"""
+            res = subprocess.run([node_bin, "-e", probe_js], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("NODE_OK", res.stdout)
+
+    def test_readme_hub_documentation(self):
+        readme_path = SCRIPTS_DIR.parent / "README.md"
+        readme = readme_path.read_text(encoding="utf-8")
+        for marker in (
+            "## 多节点统一控制台",
+            "https://cf-opt-oracle.fwqaaq.com",
+            "`oracle`",
+            "`nas`",
+            "`mi10`",
+            "`screen`",
+            "scripts/join-hub.sh",
+            "scripts/join-hub.ps1",
+            "POST /api/hub/heartbeat",
+            "备用独立域名说明",
+        ):
+            self.assertIn(marker, readme)
 
 
 if __name__ == "__main__":

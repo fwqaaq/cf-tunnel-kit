@@ -333,6 +333,43 @@
         <div id="modalNodeList" class="modal-node-list"></div>
       </div>
       <div class="modal-body">
+        <details id="nodeJoinGuide" class="join-guide" open>
+          <summary class="join-guide-summary">
+            <span>📖 新增节点接入说明与 JSON 一键导入</span>
+            <span class="sub">跑一键脚本 → 复制 JSON 导入 → 测试连接 → 保存</span>
+          </summary>
+          <div class="join-guide-body">
+            <ol class="join-steps">
+              <li>在新机器进入 <code>cf-tunnel-kit</code> 目录运行下方一键接入脚本（自动安装隧道、配置心跳与生成 <code>CF_OPT_HUB_SECRET</code>）。</li>
+              <li>复制脚本输出的「节点 JSON」，粘贴到下方文本框点击「解析并填充表单」。</li>
+              <li>点击表单底部「🔌 测试连接」确认连通与 HMAC 鉴权通过后，点击「💾 保存节点」。</li>
+            </ol>
+            <div class="join-cmd-grid">
+              <div class="join-cmd-box">
+                <div class="row">
+                  <span class="sub">Linux / macOS 一键接入命令</span>
+                  <button id="btnCopyJoinUnix" class="sm" type="button" onclick="copyJoinCommand('unix')">复制命令</button>
+                </div>
+                <pre id="joinCmdUnix" class="join-cmd-pre"></pre>
+              </div>
+              <div class="join-cmd-box">
+                <div class="row">
+                  <span class="sub">Windows (PowerShell) 一键接入命令</span>
+                  <button id="btnCopyJoinWin" class="sm" type="button" onclick="copyJoinCommand('win')">复制命令</button>
+                </div>
+                <pre id="joinCmdWin" class="join-cmd-pre"></pre>
+              </div>
+            </div>
+            <div class="join-import-box">
+              <label for="nodeJsonImportInput">粘贴节点 JSON 一键导入表单</label>
+              <textarea id="nodeJsonImportInput" rows="3" placeholder='{"id":"win","name":"Windows PC","mode":"remote","public_url":"https://cf-opt-win.fwqaaq.com","secret":"...","management_hosts":["cf-opt-win.fwqaaq.com"]}'></textarea>
+              <div class="row" style="justify-content:space-between;margin-top:6px">
+                <span id="nodeJsonImportStatus" class="sub">支持脚本输出的节点 JSON 或末尾摘要 JSON</span>
+                <button id="btnImportNodeJson" class="sm primary" type="button" onclick="importNodeJsonFromInput()">解析并填充表单</button>
+              </div>
+            </div>
+          </div>
+        </details>
         <form id="nodeEditForm" onsubmit="event.preventDefault(); saveHubNode();">
           <div class="card-h" style="margin-bottom:10px">
             <span id="nodeFormTitle" class="card-title">新增节点</span>

@@ -1065,8 +1065,137 @@ async function deleteRoute(hostEnc, isProtected){
 // 节点管理模态框（Hub Nodes CRUD & 测试连接）
 // =========================================================================
 
+function getHubOrigin(){
+  if(typeof window !== 'undefined' && window.location && window.location.origin && /^https?:\/\//i.test(window.location.origin)){
+    return window.location.origin.replace(/\/+$/, '');
+  }
+  return 'https://cf-opt-oracle.fwqaaq.com';
+}
+
+function buildJoinCommands(hubOrigin){
+  const hub = (hubOrigin || getHubOrigin()).replace(/\/+$/, '');
+  return {
+    unix: `bash scripts/join-hub.sh --hub ${hub} --node-id <节点ID> --name "<显示名称>" --domain <管理域名>`,
+    win: `powershell -ExecutionPolicy Bypass -File scripts/join-hub.ps1 --hub ${hub} --node-id <节点ID> --name "<显示名称>" --domain <管理域名>`,
+  };
+}
+
+function renderJoinGuideCommands(){
+  const cmds = buildJoinCommands(getHubOrigin());
+  const unixEl = document.getElementById('joinCmdUnix');
+  const winEl = document.getElementById('joinCmdWin');
+  if(unixEl) unixEl.textContent = cmds.unix;
+  if(winEl) winEl.textContent = cmds.win;
+}
+
+function copyJoinCommand(kind){
+  const el = document.getElementById(kind === 'win' ? 'joinCmdWin' : 'joinCmdUnix');
+  if(!el) return;
+  const txt = el.textContent || '';
+  if(!txt) return;
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(txt).then(() => toast('已复制一键接入命令'));
+  } else {
+    toast('当前浏览器不支持自动复制，请手动复制', true);
+  }
+}
+
+function parseNodeImportJson(rawText){
+  let text = String(rawText || '').trim();
+  if(!text) throw new Error('请先粘贴节点 JSON');
+  const fenceMatch = text.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if(fenceMatch) text = fenceMatch[1].trim();
+  let parsed;
+  try{
+    parsed = JSON.parse(text);
+  }catch(e){
+    throw new Error(`JSON 格式无效: ${e.message}`);
+  }
+  if(!parsed || typeof parsed !== 'object' || Array.isArray(parsed)){
+    throw new Error('JSON 必须是对象格式');
+  }
+  const src = (parsed.node && typeof parsed.node === 'object' && !Array.isArray(parsed.node))
+    ? parsed.node
+    : parsed;
+  const id = String(src.id || src.node_id || '').trim();
+  if(!id) throw new Error('缺少必填字段 id（或 node_id）');
+  if(!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id)){
+    throw new Error('节点 id 仅允许字母、数字、下划线和连字符，且以字母或数字开头');
+  }
+  const modeRaw = String(src.mode || 'remote').trim().toLowerCase();
+  const mode = (modeRaw === 'local' || modeRaw === 'remote') ? modeRaw : 'remote';
+  const public_url = String(src.public_url || '').trim().replace(/\/+$/, '');
+  if(mode === 'remote' && !public_url){
+    throw new Error('remote 节点缺少必填字段 public_url');
+  }
+  let mgmtHosts = [];
+  if(Array.isArray(src.management_hosts)){
+    mgmtHosts = src.management_hosts.map(x => String(x || '').trim()).filter(Boolean);
+  } else if(typeof src.management_hosts === 'string'){
+    mgmtHosts = src.management_hosts.split(',').map(x => x.trim()).filter(Boolean);
+  }
+  if(!mgmtHosts.length && public_url){
+    try{
+      const host = new URL(public_url).hostname;
+      if(host) mgmtHosts = [host];
+    }catch(_){}
+  }
+  return {
+    id,
+    name: String(src.name || id).trim() || id,
+    mode,
+    public_url,
+    secret: src.secret !== undefined && src.secret !== null ? String(src.secret).trim() : '',
+    management_hosts: mgmtHosts,
+    cf_access_client_id: String(src.cf_access_client_id || '').trim(),
+    cf_access_client_secret: src.cf_access_client_secret !== undefined && src.cf_access_client_secret !== null
+      ? String(src.cf_access_client_secret).trim()
+      : '',
+    enabled: src.enabled !== false,
+  };
+}
+
+function importNodeJsonFromInput(){
+  const inputEl = document.getElementById('nodeJsonImportInput');
+  const statusEl = document.getElementById('nodeJsonImportStatus');
+  try{
+    const node = parseNodeImportJson(inputEl ? inputEl.value : '');
+    const existing = HUB_NODES.find(x => x.id === node.id);
+    if(existing){
+      editHubNode(node.id);
+    } else {
+      resetNodeForm();
+      const idInput = document.getElementById('nodeIdInput');
+      idInput.value = node.id;
+      idInput.disabled = false;
+    }
+    document.getElementById('nodeNameInput').value = node.name;
+    document.getElementById('nodeModeInput').value = node.mode;
+    document.getElementById('nodeUrlInput').value = node.public_url;
+    if(node.secret) document.getElementById('nodeSecretInput').value = node.secret;
+    document.getElementById('nodeMgmtHostsInput').value = node.management_hosts.join(', ');
+    if(node.cf_access_client_id) document.getElementById('nodeCfIdInput').value = node.cf_access_client_id;
+    if(node.cf_access_client_secret) document.getElementById('nodeCfSecretInput').value = node.cf_access_client_secret;
+    document.getElementById('nodeEnabledInput').checked = node.enabled;
+    onNodeModeChange();
+    if(statusEl){
+      statusEl.textContent = `✓ 已导入节点 [${node.id}]${existing ? '（已匹配现有节点，保存将更新）' : ''}，请点击「🔌 测试连接」验证`;
+      statusEl.style.color = 'var(--ok)';
+    }
+    toast(`已填充节点 [${node.id}] 表单，请测试连接后保存`);
+  }catch(e){
+    const msg = e && e.message ? e.message : '导入失败';
+    if(statusEl){
+      statusEl.textContent = `✗ ${msg}`;
+      statusEl.style.color = 'var(--err)';
+    }
+    toast(msg, true);
+  }
+}
+
 async function openNodeModal(nodeId=null){
   document.getElementById('nodeManageModal').classList.remove('hidden');
+  renderJoinGuideCommands();
   await loadModalNodes();
   if(nodeId && HUB_NODES.some(n => n.id === nodeId)){
     editHubNode(nodeId);
@@ -1104,6 +1233,16 @@ function renderModalNodeList(){
 
 function resetNodeForm(){
   MODAL_EDIT_ID = null;
+  renderJoinGuideCommands();
+  const guideEl = document.getElementById('nodeJoinGuide');
+  if(guideEl) guideEl.open = true;
+  const impInput = document.getElementById('nodeJsonImportInput');
+  const impStatus = document.getElementById('nodeJsonImportStatus');
+  if(impInput) impInput.value = '';
+  if(impStatus){
+    impStatus.textContent = '支持脚本输出的节点 JSON 或末尾摘要 JSON';
+    impStatus.style.color = '';
+  }
   document.getElementById('nodeFormTitle').textContent = '新增节点';
   document.getElementById('nodeFormModeBadge').textContent = 'NEW';
   const idInput = document.getElementById('nodeIdInput');
@@ -1128,6 +1267,9 @@ function editHubNode(id){
   const n = HUB_NODES.find(x => x.id === id);
   if(!n) return;
   MODAL_EDIT_ID = id;
+  renderJoinGuideCommands();
+  const guideEl = document.getElementById('nodeJoinGuide');
+  if(guideEl) guideEl.open = false;
   document.getElementById('nodeFormTitle').textContent = `编辑节点：${n.name || n.id}`;
   document.getElementById('nodeFormModeBadge').textContent = (n.mode || 'remote').toUpperCase();
   const idInput = document.getElementById('nodeIdInput');

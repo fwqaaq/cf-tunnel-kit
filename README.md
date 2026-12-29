@@ -254,6 +254,95 @@ DEPLOY_ENV_FILE=.deploy.node2.env ./scripts/deploy-nas.sh
 | `cf-opt routes delete <hostname>` | 删除指定路由并安全重载 `cloudflared`（修改或删除核心保护路由需加 `--yes`） |
 | `cf-opt export [clash\|surge\|hosts]` | 在终端输出包含当前全部受管域名的客户端接入配置片段 |
 
+## 多节点统一控制台
+
+当手头同时运行多台 NAS、桌面主机与云服务器时，可启用内置 **Hub 多节点总控** 模式：由一台总控节点统一聚合各节点的 Tunnel 状态、双段测速与路由管理，同时每台节点仍保留独立的本地 Web 控制台与自愈能力，互不单点依赖。
+
+### 架构图（文字版）
+
+```text
+管理员浏览器 / AI Agent
+        │  HTTPS (Cookie 会话认证)
+        ▼
+┌───────────────────────────────────────────────────────────┐
+│  总控节点 Hub: oracle (https://cf-opt-oracle.fwqaaq.com)  │
+│  ├─ mode=local  -> 本机直调 LocalDispatchFn               │
+│  └─ mode=remote -> HubProxyClient (HMAC-SHA256 防重放签名) │
+└───────┬───────────────────────┬───────────────────┬───────┘
+        │ HTTPS /api/* +        │                   │
+        │ 30s 心跳              │                   │
+        ▼                       ▼                   ▼
+┌───────────────┐       ┌───────────────┐   ┌───────────────┐
+│ 节点 nas      │       │ 节点 mi10     │   │ 节点 screen   │
+│ (mode=remote) │       │ (mode=remote) │   │ (mode=remote) │
+│ 独立入口:     │       │ 独立入口:     │   │ 独立入口:     │
+│ cf-opt.       │       │ cf-opt-mi10.  │   │ cf-opt-screen.│
+│ fwqaaq.com    │       │ fwqaaq.com    │   │ fwqaaq.com    │
+└───────────────┘       └───────────────┘   └───────────────┘
+        ▲                       ▲                   ▲
+        └──── 每 30s 主动 POST /api/hub/heartbeat ──┘
+              (CF_OPT_HUB_URL + CF_OPT_NODE_ID + HMAC 签名)
+```
+
+### 现有节点清单与总控入口
+
+- **总控统一入口**：`https://cf-opt-oracle.fwqaaq.com`（登录后顶部显示多节点切换栏与「全局总览」）
+
+| 节点 ID | 显示名称 | 接入模式 | 独立管理域名（备用入口） | 说明 |
+| --- | --- | --- | --- | --- |
+| `oracle` | Oracle 总控 | `local` | `https://cf-opt-oracle.fwqaaq.com` | Hub 总控所在节点，本机进程直调 |
+| `nas` | NAS 主力机 | `remote` | `https://cf-opt.fwqaaq.com` | 家宽 NAS（Docker `host` 模式） |
+| `mi10` | Mi 10 节点 | `remote` | `https://cf-opt-mi10.fwqaaq.com` | Linux / Android 环境节点 |
+| `screen` | Screen 节点 | `remote` | `https://cf-opt-screen.fwqaaq.com` | 远端屏幕/轻量终端节点 |
+
+### 新增节点接入步骤（一键脚本 + 面板导入）
+
+**第一步：在新机器上运行一键接入脚本**
+
+脚本会自动检测平台、调用 `scripts/install.py` 完成隧道与 `cf-optimizer` 安装（已安装节点重跑幂等，不会覆盖已有证书、路由或密码），自动写入 `CF_OPT_HUB_SECRET`、`CF_OPT_HUB_URL` 与 `CF_OPT_NODE_ID`，并在结尾输出节点 JSON：
+
+- **Linux / macOS**：
+
+```bash
+bash scripts/join-hub.sh \
+  --hub https://cf-opt-oracle.fwqaaq.com \
+  --node-id mac \
+  --name "Mac Mini" \
+  --domain cf-opt-mac.fwqaaq.com
+```
+
+- **Windows（PowerShell）**：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/join-hub.ps1 `
+  --hub https://cf-opt-oracle.fwqaaq.com `
+  --node-id win `
+  --name "Windows PC" `
+  --domain cf-opt-win.fwqaaq.com
+```
+
+> [!TIP]
+> 支持 `--dry-run` 仅校验参数并输出 JSON / curl 示例而不修改本机文件；脚本最后一行会输出单行机器可读 JSON 摘要，便于 AI Agent 直接解析并调用 Hub API 注册。
+
+**第二步：在总控面板导入并验证**
+
+1. 打开总控入口 `https://cf-opt-oracle.fwqaaq.com`，点击顶部导航栏「**⚙ 节点管理**」→「**+ 新增节点**」。
+2. 在弹窗内的「**📥 新增节点接入说明与 JSON 一键导入**」中，将新机器脚本输出的节点 JSON 粘贴到文本框，点击「**解析并填充表单**」（自动填充 `id`、`name`、`mode=remote`、`public_url`、`secret` 与 `management_hosts`）。
+3. 点击底部「**🔌 测试连接**」，确认返回 `连接与 HMAC 鉴权成功` 与版本号一致后，点击「**💾 保存节点**」即可纳入全局总览与切节点管理。
+
+### 心跳机制说明
+
+- **主动上报**：配置了 `CF_OPT_HUB_URL` 与 `CF_OPT_NODE_ID` 的节点每 **30 s** 向总控 `POST /api/hub/heartbeat` 发送一次心跳，使用节点自身的 `CF_OPT_HUB_SECRET` 进行 HMAC-SHA256 签名（防重放 Nonce + 时间窗校验），携带隧道连接数、优选节点、协议与版本号摘要。
+- **双维健康判定**：总控同时执行主动轮询与心跳保活（默认 TTL `90 s`）：
+  - 当总控公网拉取失败但心跳仍新鲜时，面板标记为「**隧道中断（进程在线）**」，便于区分公网链路故障与节点宕机；
+  - 若节点在面板中被禁用（`enabled: false`），心跳请求会被总控明确拒绝（`403`）。
+
+### 备用独立域名说明
+
+- 每个远端节点的 `public_url`（如 `https://cf-opt-win.fwqaaq.com`）与 `management_hosts` 均作为独立受保护路由保留在节点本地。
+- 即使总控节点临时维护、重启或跨区链路波动，管理员仍可直接打开各节点的独立管理域名登录本地控制台进行测速、改路由或排障，不产生单点控制故障。
+- 总控同时内置**跨节点管理域名防抢占校验**：不允许通过 Hub 代理修改其他节点已声明的 `management_hosts`，防止误操作覆盖节点管理入口。
+
 ## API 参考
 
 ### 公开探活与静态资源
