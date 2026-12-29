@@ -41,6 +41,8 @@ services:
       - CF_OPT_TUNNEL_NAME=${CF_OPT_TUNNEL_NAME:-nas-tunnel}
       - CF_OPT_VERIFY_HOST=${CF_OPT_VERIFY_HOST:-nas.example.com}
       - CF_OPT_MANAGED_HOSTS=${CF_OPT_MANAGED_HOSTS:-nas.example.com,cf-opt.example.com,ssh.example.com}
+      - CF_OPT_HUB_URL=${CF_OPT_HUB_URL:-}
+      - CF_OPT_NODE_ID=${CF_OPT_NODE_ID:-}
       - CF_OPT_PROTECTED_HOSTS=${CF_OPT_PROTECTED_HOSTS:-cf-opt.example.com,ssh.example.com}
       - CF_OPT_LAN_IP=${CF_OPT_LAN_IP:-192.168.1.100}
       - HTTP_PROXY=
