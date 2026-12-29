@@ -1,9 +1,15 @@
+import hashlib
+import hmac
+import json
+import os
 import socket
 import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -14,9 +20,10 @@ if str(APP_DIR) not in sys.path:
 
 from unittest import mock
 
-from config import AuthManager, StateStore, resolve_docker_socket
+import config
+from config import AuthManager, StateStore, ensure_hub_secret, resolve_docker_socket
 from dns_server import PreferredDNSServer, build_dns_response, parse_dns_question
-from engine import OptimizerEngine
+from engine import OperationTracker, OptimizerEngine
 from routes_mgr import (
     RoutesManager,
     build_remote_ingress_payload,
@@ -555,6 +562,358 @@ ingress:
             self.assertTrue(res_ok["ok"])
             self.assertEqual(sync_calls, [2])
             self.assertIn("web.example.com", mgr_sync_ok.get_hostnames())
+
+    def test_p1_hub_hmac_signature_nonce_and_ensure_secret(self):
+        hub_secret = "0123456789abcdef" * 4
+        auth = AuthManager(
+            password="pw",
+            token="tok_local",
+            cookie_secret="csec",
+            hub_secret=hub_secret,
+            local_token_only=True,
+        )
+
+        def sign_headers(method: str, path_q: str, body: bytes, ts: int, nonce: str, secret: str = hub_secret):
+            body_hash = hashlib.sha256(body).hexdigest()
+            canonical = f"{ts}\n{nonce}\n{method.upper()}\n{path_q}\n{body_hash}"
+            sig = hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+            return {
+                "X-CF-Hub-Ts": str(ts),
+                "X-CF-Hub-Nonce": nonce,
+                "X-CF-Hub-Sig": sig,
+                "X-CF-Hub-Actor": "hub-oracle",
+            }
+
+        now_ts = 1700000000
+        body = b'{"mode":"auto"}'
+        hdrs = sign_headers("POST", "/api/tunnel/select?async=1", body, now_ts, "nonce-1")
+        ok, err = auth.verify_hub_signature(hdrs, "POST", "/api/tunnel/select?async=1", body, now_ts=now_ts + 5)
+        self.assertTrue(ok)
+        self.assertEqual(err, "ok")
+
+        # Replay with same nonce must fail
+        ok2, err2 = auth.verify_hub_signature(hdrs, "POST", "/api/tunnel/select?async=1", body, now_ts=now_ts + 6)
+        self.assertFalse(ok2)
+        self.assertEqual(err2, "replay_detected")
+
+        # Body tamper must fail
+        hdrs_tamper = sign_headers("POST", "/api/tunnel/select?async=1", body, now_ts, "nonce-2")
+        ok3, err3 = auth.verify_hub_signature(hdrs_tamper, "POST", "/api/tunnel/select?async=1", b'{"mode":"manual"}', now_ts=now_ts)
+        self.assertFalse(ok3)
+        self.assertEqual(err3, "unauthorized")
+
+        # Clock skew > 60s must fail
+        hdrs_skew = sign_headers("GET", "/api/status", b"", now_ts - 120, "nonce-3")
+        ok4, err4 = auth.verify_hub_signature(hdrs_skew, "GET", "/api/status", b"", now_ts=now_ts)
+        self.assertFalse(ok4)
+        self.assertEqual(err4, "clock_skew")
+
+        # Bearer allowed locally, rejected when CF-Connecting-IP or CF-Ray is present
+        self.assertTrue(auth.verify_bearer("Bearer tok_local", headers={"Host": "127.0.0.1:18099"}))
+        self.assertFalse(
+            auth.verify_bearer(
+                "Bearer tok_local",
+                headers={"CF-Connecting-IP": "203.0.113.10"},
+            )
+        )
+        self.assertFalse(
+            auth.verify_bearer(
+                "Bearer tok_local",
+                headers={"CF-Ray": "8f1234567890abcd-SJC"},
+            )
+        )
+
+        # ensure_hub_secret preserves existing lines and creates 64-hex CF_OPT_HUB_SECRET
+        with tempfile.TemporaryDirectory() as td:
+            auth_env = Path(td) / "auth.env"
+            auth_env.write_text(
+                "CF_OPT_PASSWORD=pass123\nCF_OPT_TOKEN=tok123\nCF_OPT_COOKIE_SECRET=csec123\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("CF_OPT_HUB_SECRET", None)
+                gen1 = ensure_hub_secret(auth_env)
+                self.assertEqual(len(gen1), 64)
+                content = auth_env.read_text(encoding="utf-8")
+                self.assertIn("CF_OPT_PASSWORD=pass123", content)
+                self.assertIn("CF_OPT_TOKEN=tok123", content)
+                self.assertIn(f"CF_OPT_HUB_SECRET={gen1}", content)
+
+                # Calling again reuses the existing secret
+                os.environ.pop("CF_OPT_HUB_SECRET", None)
+                gen2 = ensure_hub_secret(auth_env)
+                self.assertEqual(gen1, gen2)
+
+    def test_p1_operation_tracker(self):
+        tracker = OperationTracker(max_size=3, ttl_sec=60)
+        op1 = tracker.submit("tunnel/select", lambda: {"ok": True, "mode": "auto"}, delay_sec=0.01, actor="hub-oracle")
+        op2 = tracker.submit("routes/upsert", lambda: {"ok": False, "error": "boom"}, delay_sec=0.01)
+
+        deadline = time.monotonic() + 3.0
+        res1 = None
+        res2 = None
+        while time.monotonic() < deadline:
+            res1 = tracker.get(op1)
+            res2 = tracker.get(op2)
+            if res1 and res1["status"] != "running" and res2 and res2["status"] != "running":
+                break
+            time.sleep(0.02)
+
+        self.assertIsNotNone(res1)
+        self.assertEqual(res1["status"], "done")
+        self.assertEqual(res1["actor"], "hub-oracle")
+        self.assertTrue(res1["result"]["ok"])
+
+        self.assertIsNotNone(res2)
+        self.assertEqual(res2["status"], "failed")
+        self.assertEqual(res2["error"], "boom")
+
+        # Max size pruning keeps most recent 3
+        op3 = tracker.submit("op3", lambda: {"ok": True}, delay_sec=0.0)
+        op4 = tracker.submit("op4", lambda: {"ok": True}, delay_sec=0.0)
+        time.sleep(0.05)
+        present = [op_id for op_id in (op1, op2, op3, op4) if tracker.get(op_id) is not None]
+        self.assertEqual(len(present), 3)
+
+    def test_p1_web_auth_ratelimit_hmac_versions_and_async_ops(self):
+        hub_secret = "abcdef0123456789" * 4
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "config.yml").write_text(
+                "tunnel: 11111111-1111-1111-1111-111111111111\n"
+                "credentials-file: /etc/cloudflared/11111111-1111-1111-1111-111111111111.json\n\n"
+                "ingress:\n"
+                "  - hostname: cf-opt.example.com\n"
+                "    service: http://127.0.0.1:18099\n"
+                "  - service: http_status:404\n",
+                encoding="utf-8",
+            )
+            store = StateStore(p / "state.json")
+            auth = AuthManager(
+                password="pw",
+                token="tok123",
+                cookie_secret="sec",
+                hub_secret=hub_secret,
+                local_token_only=True,
+            )
+            fake_docker = FakeDocker()
+            tmgr = TunnelManager(
+                config_dir=p,
+                verify_host="nas.example.com",
+                docker_client=fake_docker,
+                metrics_reader=lambda _u: {"reachable": True, "ha_connections": 4, "avg_smoothed_rtt_ms": 150.0},
+                http_prober=lambda _h, _ip: (True, 200),
+            )
+            rmgr = RoutesManager(
+                config_dir=p,
+                base_domain="example.com",
+                docker_client=fake_docker,
+                metrics_reader=lambda _u: {"reachable": True, "ha_connections": 4},
+                validator=lambda _b, _y: (True, "OK"),
+                dns_router=lambda _b, _c, _t, h, ov: (True, "OK"),
+            )
+            eng = OptimizerEngine(store=store, tunnel_mgr=tmgr, routes_mgr=rmgr)
+            srv = create_server(0, auth, store, eng, web_dir=WEB_DIR)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+            def http_call(method: str, path_q: str, body_obj=None, headers=None):
+                data = json.dumps(body_obj).encode("utf-8") if body_obj is not None else None
+                hdrs = {"Connection": "close"}
+                if data is not None:
+                    hdrs["Content-Type"] = "application/json"
+                if headers:
+                    hdrs.update(headers)
+                req = urllib.request.Request(f"http://127.0.0.1:{port}{path_q}", data=data, headers=hdrs, method=method)
+                try:
+                    with opener.open(req, timeout=5) as resp:
+                        return resp.status, dict(resp.headers), json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    return exc.code, dict(exc.headers), json.loads(exc.read().decode("utf-8"))
+
+            def hub_call(method: str, path_q: str, body_obj=None, ts_offset: int = 0, nonce: str | None = None, actor: str = "hub-oracle"):
+                raw = json.dumps(body_obj).encode("utf-8") if body_obj is not None else b""
+                ts = int(time.time()) + ts_offset
+                nc = nonce or f"n-{time.time_ns()}"
+                bhash = hashlib.sha256(raw).hexdigest()
+                canon = f"{ts}\n{nc}\n{method.upper()}\n{path_q}\n{bhash}"
+                sig = hmac.new(hub_secret.encode("utf-8"), canon.encode("utf-8"), hashlib.sha256).hexdigest()
+                hdrs = {
+                    "Connection": "close",
+                    "X-CF-Hub-Ts": str(ts),
+                    "X-CF-Hub-Nonce": nc,
+                    "X-CF-Hub-Sig": sig,
+                    "X-CF-Hub-Actor": actor,
+                }
+                if body_obj is not None:
+                    hdrs["Content-Type"] = "application/json"
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path_q}",
+                    data=raw if body_obj is not None else None,
+                    headers=hdrs,
+                    method=method,
+                )
+                try:
+                    with opener.open(req, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    return exc.code, json.loads(exc.read().decode("utf-8"))
+
+            try:
+                # 1. /api/auth/check and /api/status return version fields
+                st_chk, _, chk_body = http_call("GET", "/api/auth/check")
+                self.assertEqual(st_chk, 200)
+                self.assertFalse(chk_body["authenticated"])
+                self.assertEqual(chk_body["app_version"], config.APP_VERSION)
+                self.assertEqual(chk_body["api_version"], 2)
+                self.assertFalse(chk_body["hub_enabled"])
+
+                st_stat, _, stat_body = http_call(
+                    "GET",
+                    "/api/status",
+                    headers={"Authorization": "Bearer tok123"},
+                )
+                self.assertEqual(st_stat, 200)
+                self.assertEqual(stat_body["app_version"], config.APP_VERSION)
+                self.assertEqual(stat_body["api_version"], 2)
+                self.assertIn("cf-opt.example.com", stat_body["protected_hosts"])
+
+                # 2. Public CF-Connecting-IP rejects static Bearer token
+                st_pub, _, _ = http_call(
+                    "GET",
+                    "/api/routes",
+                    headers={
+                        "Authorization": "Bearer tok123",
+                        "CF-Connecting-IP": "198.51.100.77",
+                    },
+                )
+                self.assertEqual(st_pub, 401)
+
+                # 3. Login rate limit: 5 failures -> 6th gets 429
+                for _ in range(5):
+                    st_bad, _, _ = http_call(
+                        "POST",
+                        "/api/login",
+                        {"password": "wrong"},
+                        headers={"CF-Connecting-IP": "198.51.100.55"},
+                    )
+                    self.assertEqual(st_bad, 401)
+
+                st_429, hdr_429, body_429 = http_call(
+                    "POST",
+                    "/api/login",
+                    {"password": "pw"},
+                    headers={"CF-Connecting-IP": "198.51.100.55"},
+                )
+                self.assertEqual(st_429, 429)
+                self.assertIn("Retry-After", hdr_429)
+                self.assertGreater(body_429["retry_after"], 0)
+
+                # Another IP can still login; X-Forwarded-Proto: https adds Secure
+                st_ok_https, hdr_https, _ = http_call(
+                    "POST",
+                    "/api/login",
+                    {"password": "pw"},
+                    headers={
+                        "CF-Connecting-IP": "198.51.100.56",
+                        "X-Forwarded-Proto": "https",
+                    },
+                )
+                self.assertEqual(st_ok_https, 200)
+                self.assertIn("Secure", hdr_https.get("Set-Cookie", ""))
+
+                # Plain HTTP login does not include Secure
+                st_ok_http, hdr_http, _ = http_call(
+                    "POST",
+                    "/api/login",
+                    {"password": "pw"},
+                    headers={"CF-Connecting-IP": "198.51.100.57"},
+                )
+                self.assertEqual(st_ok_http, 200)
+                self.assertNotIn("Secure", hdr_http.get("Set-Cookie", ""))
+
+                # 4. Hub HMAC auth: clock skew, replay, and valid async ops
+                st_skew, skew_body = hub_call("GET", "/api/status", ts_offset=-120)
+                self.assertEqual(st_skew, 401)
+                self.assertEqual(skew_body["error"], "clock_skew")
+                self.assertIn("server_ts", skew_body)
+
+                st_rep1, _ = hub_call("GET", "/api/status", nonce="fixed-nonce-1")
+                self.assertEqual(st_rep1, 200)
+                st_rep2, rep_body = hub_call("GET", "/api/status", nonce="fixed-nonce-1")
+                self.assertEqual(st_rep2, 401)
+                self.assertEqual(rep_body["error"], "replay_detected")
+
+                # 5. Async tunnel/select: invalid params -> 400 sync; valid -> 202 + op_id -> poll /api/ops/<op_id>
+                st_tbad, _ = hub_call("POST", "/api/tunnel/select?async=1", {"mode": "invalid"})
+                self.assertEqual(st_tbad, 400)
+
+                st_tok, tok_body = hub_call(
+                    "POST",
+                    "/api/tunnel/select?async=1",
+                    {"mode": "manual", "protocol": "http2", "ip_version": "4", "edges": ["198.41.200.33:7844"], "verify_timeout": 1},
+                )
+                self.assertEqual(st_tok, 202)
+                self.assertTrue(tok_body["async"])
+                op_id_t = tok_body["op_id"]
+
+                op_res_t = None
+                for _ in range(40):
+                    st_op, op_res_t = hub_call("GET", f"/api/ops/{op_id_t}")
+                    self.assertEqual(st_op, 200)
+                    if op_res_t["status"] != "running":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(op_res_t["status"], "done")
+                self.assertTrue(op_res_t["result"]["ok"])
+
+                # 6. Async routes/upsert & routes/delete + actor audit trail
+                st_u, u_body = hub_call(
+                    "POST",
+                    "/api/routes/upsert?async=1",
+                    {"hostname": "api", "service": "http://127.0.0.1:8080", "bind_dns": False, "verify_timeout": 1},
+                )
+                self.assertEqual(st_u, 202)
+                op_id_u = u_body["op_id"]
+                op_res_u = None
+                for _ in range(40):
+                    _, op_res_u = hub_call("GET", f"/api/ops/{op_id_u}")
+                    if op_res_u["status"] != "running":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(op_res_u["status"], "done")
+                self.assertTrue(op_res_u["result"]["ok"])
+                self.assertIn("api.example.com", rmgr.get_hostnames())
+
+                # Verify actor prefix in store history
+                hist = store.snapshot().get("history", [])
+                self.assertTrue(any(h.get("actor") == "hub-oracle" and "[hub-oracle]" in h.get("detail", "") for h in hist))
+
+                st_d, d_body = hub_call(
+                    "POST",
+                    "/api/routes/delete?async=1",
+                    {"hostname": "api.example.com", "verify_timeout": 1},
+                )
+                self.assertEqual(st_d, 202)
+                op_id_d = d_body["op_id"]
+                op_res_d = None
+                for _ in range(40):
+                    _, op_res_d = hub_call("GET", f"/api/ops/{op_id_d}")
+                    if op_res_d["status"] != "running":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(op_res_d["status"], "done")
+                self.assertTrue(op_res_d["result"]["ok"])
+                self.assertNotIn("api.example.com", rmgr.get_hostnames())
+
+                # 404 on unknown op_id
+                st_404, _ = hub_call("GET", "/api/ops/nonexistent_op_id")
+                self.assertEqual(st_404, 404)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

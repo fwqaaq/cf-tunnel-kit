@@ -6,6 +6,7 @@ import re
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -509,12 +510,35 @@ class RoutesManager:
         parsed, _ = self._read_parsed()
         return [r["hostname"] for r in parsed.get("routes") or []]
 
+    def get_protected_hosts(self, routes: Optional[List[Dict[str, Any]]] = None) -> Set[str]:
+        prot = set(self.protected_hosts)
+        if routes is None:
+            parsed, _ = self._read_parsed()
+            routes = list(parsed.get("routes") or [])
+        port_suffix = f":{config.APP_PORT}"
+        for r in routes:
+            h = (r.get("hostname") or "").strip().lower()
+            svc = (r.get("service") or "").strip().lower()
+            if not h:
+                continue
+            if h == f"cf-opt.{self.base_domain}" or (
+                h.startswith("cf-opt-") and h.endswith(f".{self.base_domain}")
+            ):
+                prot.add(h)
+            elif svc.endswith(port_suffix) and (
+                "127.0.0.1" in svc or "localhost" in svc or "host.docker.internal" in svc
+            ):
+                prot.add(h)
+        return prot
+
     def list_routes(self) -> Dict[str, Any]:
         parsed, raw = self._read_parsed()
+        routes = parsed.get("routes") or []
+        prot = self.get_protected_hosts(routes)
         items = []
-        for r in parsed.get("routes") or []:
+        for r in routes:
             item = dict(r)
-            item["protected"] = r["hostname"] in self.protected_hosts
+            item["protected"] = r["hostname"] in prot
             items.append(item)
         return {
             "ok": True,
@@ -525,18 +549,14 @@ class RoutesManager:
             "raw_yml": raw,
         }
 
-    def upsert_route(
+    def _prepare_upsert(
         self,
-        store,
         hostname_raw: str,
         service_raw: str,
         orig_hostname: str = "",
-        bind_dns: bool = True,
-        overwrite_dns: bool = False,
         no_tls_verify: bool = False,
         http_host_header: str = "",
         confirm_protected: bool = False,
-        verify_timeout: int = 15,
     ) -> Dict[str, Any]:
         try:
             hostname, warning = normalize_hostname(hostname_raw, self.base_domain)
@@ -547,16 +567,21 @@ class RoutesManager:
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
 
+        parsed, prev_raw = self._read_parsed()
+        routes = list(parsed.get("routes") or [])
+        prot = self.get_protected_hosts(routes)
+        if hostname == f"cf-opt.{self.base_domain}" or (
+            hostname.startswith("cf-opt-") and hostname.endswith(f".{self.base_domain}")
+        ):
+            prot.add(hostname)
+
         orig = (orig_hostname or "").strip().lower()
-        if ((orig and orig in self.protected_hosts) or hostname in self.protected_hosts) and not confirm_protected:
+        if ((orig and orig in prot) or hostname in prot) and not confirm_protected:
             return {
                 "ok": False,
                 "needs_confirm": True,
                 "error": f"{orig or hostname} 为核心管理/SSH 保护路由，修改前请勾选二次确认",
             }
-
-        parsed, prev_raw = self._read_parsed()
-        routes = list(parsed.get("routes") or [])
 
         existing_idx = next((i for i, r in enumerate(routes) if r["hostname"] == hostname), None)
         orig_idx = next((i for i, r in enumerate(routes) if orig and r["hostname"] == orig), None)
@@ -584,7 +609,7 @@ class RoutesManager:
         parsed["routes"] = routes
         candidate_yml = render_config_yml(parsed)
 
-        tmp_val = Path(tempfile.gettempdir()) / f"config.yml.validate.{os.getpid()}"
+        tmp_val = Path(tempfile.gettempdir()) / f"config.yml.validate.{os.getpid()}.{threading.get_ident()}"
         try:
             tmp_val.write_text(candidate_yml, encoding="utf-8")
             val_ok, val_msg = self.validate_yml(self.cloudflared_bin, tmp_val)
@@ -596,6 +621,69 @@ class RoutesManager:
                 pass
         if not val_ok:
             return {"ok": False, "error": f"config.yml 语法校验失败: {val_msg}"}
+
+        return {
+            "ok": True,
+            "hostname": hostname,
+            "service": service,
+            "warning": warning,
+            "is_new_hostname": is_new_hostname,
+            "prev_raw": prev_raw,
+            "candidate_yml": candidate_yml,
+        }
+
+    def precheck_upsert(
+        self,
+        hostname_raw: str,
+        service_raw: str,
+        orig_hostname: str = "",
+        no_tls_verify: bool = False,
+        http_host_header: str = "",
+        confirm_protected: bool = False,
+    ) -> Dict[str, Any]:
+        res = self._prepare_upsert(
+            hostname_raw=hostname_raw,
+            service_raw=service_raw,
+            orig_hostname=orig_hostname,
+            no_tls_verify=no_tls_verify,
+            http_host_header=http_host_header,
+            confirm_protected=confirm_protected,
+        )
+        if not res.get("ok"):
+            return res
+        return {"ok": True, "hostname": res["hostname"], "service": res["service"]}
+
+    def upsert_route(
+        self,
+        store,
+        hostname_raw: str,
+        service_raw: str,
+        orig_hostname: str = "",
+        bind_dns: bool = True,
+        overwrite_dns: bool = False,
+        no_tls_verify: bool = False,
+        http_host_header: str = "",
+        confirm_protected: bool = False,
+        verify_timeout: int = 15,
+        actor: str = "",
+    ) -> Dict[str, Any]:
+        prep = self._prepare_upsert(
+            hostname_raw=hostname_raw,
+            service_raw=service_raw,
+            orig_hostname=orig_hostname,
+            no_tls_verify=no_tls_verify,
+            http_host_header=http_host_header,
+            confirm_protected=confirm_protected,
+        )
+        if not prep.get("ok"):
+            return prep
+
+        hostname = prep["hostname"]
+        service = prep["service"]
+        warning = prep["warning"]
+        is_new_hostname = prep["is_new_hostname"]
+        prev_raw = prep["prev_raw"]
+        candidate_yml = prep["candidate_yml"]
 
         dns_msg = "skipped"
         if bind_dns and (is_new_hostname or overwrite_dns):
@@ -619,6 +707,7 @@ class RoutesManager:
             action="upsert",
             detail=f"{hostname} -> {service}" + (f" (DNS: {dns_msg[:60]})" if bind_dns else " (仅本地配置)"),
             verify_timeout=verify_timeout,
+            actor=actor,
         )
         if warning and apply_res.get("ok"):
             apply_res["warning"] = warning
@@ -627,23 +716,22 @@ class RoutesManager:
         apply_res["dns"] = dns_msg
         return apply_res
 
-    def delete_route(
+    def _prepare_delete(
         self,
-        store,
         hostname_raw: str,
         confirm_protected: bool = False,
-        verify_timeout: int = 15,
     ) -> Dict[str, Any]:
         hostname = (hostname_raw or "").strip().lower()
-        if hostname in self.protected_hosts and not confirm_protected:
+        parsed, prev_raw = self._read_parsed()
+        routes = list(parsed.get("routes") or [])
+        prot = self.get_protected_hosts(routes)
+        if hostname in prot and not confirm_protected:
             return {
                 "ok": False,
                 "needs_confirm": True,
                 "error": f"{hostname} 为核心保护路由，删除会导致面板或 SSH 失联，请先二次确认",
             }
 
-        parsed, prev_raw = self._read_parsed()
-        routes = list(parsed.get("routes") or [])
         new_routes = [r for r in routes if r["hostname"] != hostname]
         if len(new_routes) == len(routes):
             return {"ok": False, "error": f"未找到路由: {hostname}"}
@@ -651,7 +739,7 @@ class RoutesManager:
         parsed["routes"] = new_routes
         candidate_yml = render_config_yml(parsed)
 
-        tmp_val = Path(tempfile.gettempdir()) / f"config.yml.validate.{os.getpid()}"
+        tmp_val = Path(tempfile.gettempdir()) / f"config.yml.validate.{os.getpid()}.{threading.get_ident()}"
         try:
             tmp_val.write_text(candidate_yml, encoding="utf-8")
             val_ok, val_msg = self.validate_yml(self.cloudflared_bin, tmp_val)
@@ -664,13 +752,43 @@ class RoutesManager:
         if not val_ok:
             return {"ok": False, "error": f"config.yml 语法校验失败: {val_msg}"}
 
+        return {
+            "ok": True,
+            "hostname": hostname,
+            "prev_raw": prev_raw,
+            "candidate_yml": candidate_yml,
+        }
+
+    def precheck_delete(
+        self,
+        hostname_raw: str,
+        confirm_protected: bool = False,
+    ) -> Dict[str, Any]:
+        res = self._prepare_delete(hostname_raw=hostname_raw, confirm_protected=confirm_protected)
+        if not res.get("ok"):
+            return res
+        return {"ok": True, "hostname": res["hostname"]}
+
+    def delete_route(
+        self,
+        store,
+        hostname_raw: str,
+        confirm_protected: bool = False,
+        verify_timeout: int = 15,
+        actor: str = "",
+    ) -> Dict[str, Any]:
+        prep = self._prepare_delete(hostname_raw=hostname_raw, confirm_protected=confirm_protected)
+        if not prep.get("ok"):
+            return prep
+
         return self._apply_with_rollback(
             store,
-            prev_raw,
-            candidate_yml,
+            prep["prev_raw"],
+            prep["candidate_yml"],
             action="delete",
-            detail=f"移除路由 {hostname}（公网立即返回 404）",
+            detail=f"移除路由 {prep['hostname']}（公网立即返回 404）",
             verify_timeout=verify_timeout,
+            actor=actor,
         )
 
     def _apply_with_rollback(
@@ -681,6 +799,7 @@ class RoutesManager:
         action: str,
         detail: str,
         verify_timeout: int = 15,
+        actor: str = "",
     ) -> Dict[str, Any]:
         if prev_raw:
             _atomic_write(self.backup_path, prev_raw)
@@ -691,7 +810,7 @@ class RoutesManager:
         if not sync_ok:
             if prev_raw:
                 _atomic_write(self.config_path, prev_raw)
-            store.add_history("routes", "rollback", f"{action} 云端同步失败({sync_msg})，已还原 config.yml", ok=False)
+            store.add_history("routes", "rollback", f"{action} 云端同步失败({sync_msg})，已还原 config.yml", ok=False, actor=actor)
             return {"ok": False, "rolled_back": True, "error": sync_msg}
 
         ok_restart, msg = self.docker.restart_container(self.container_name)
@@ -703,7 +822,7 @@ class RoutesManager:
                 except Exception:
                     pass
                 self.docker.restart_container(self.container_name)
-            store.add_history("routes", "rollback", f"{action} 重启失败({msg})，已还原 config.yml", ok=False)
+            store.add_history("routes", "rollback", f"{action} 重启失败({msg})，已还原 config.yml", ok=False, actor=actor)
             return {"ok": False, "rolled_back": True, "error": msg}
 
         deadline = time.monotonic() + verify_timeout
@@ -725,8 +844,8 @@ class RoutesManager:
                     pass
                 self.docker.restart_container(self.container_name)
             err = f"cloudflared 重载后 {verify_timeout}s 内活跃连接={last_metrics.get('ha_connections', 0)} (<2)"
-            store.add_history("routes", "rollback", f"{detail} 失败({err})，已自动还原 config.yml", ok=False)
+            store.add_history("routes", "rollback", f"{detail} 失败({err})，已自动还原 config.yml", ok=False, actor=actor)
             return {"ok": False, "rolled_back": True, "error": err, "metrics": last_metrics}
 
-        store.add_history("routes", action, detail, ok=True)
+        store.add_history("routes", action, detail, ok=True, actor=actor)
         return {"ok": True, "rolled_back": False, "metrics": last_metrics}

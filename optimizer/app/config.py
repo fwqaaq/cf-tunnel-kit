@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import shutil
@@ -8,7 +9,7 @@ import threading
 import time
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 
 def env_str(name: str, default: str = "") -> str:
@@ -40,11 +41,21 @@ if RUNTIME_MODE not in ("docker", "native"):
 
 DESKTOP_MODE = env_bool("CF_OPT_DESKTOP_MODE", False)
 
+APP_VERSION = "1.2.0"
+API_VERSION = 2
+
 APP_PORT = env_int("CF_OPT_PORT", 18099)
 DNS_PORT = env_int("CF_OPT_DNS_PORT", 18053)
 DATA_DIR = Path(env_str("CF_OPT_DATA_DIR", "/data" if IN_DOCKER else str(REPO_ROOT / "optimizer" / "state")))
 CONFIG_DIR = Path(env_str("CF_OPT_CONFIG_DIR", "/etc/cloudflared" if IN_DOCKER else str(REPO_ROOT / "config")))
 WEB_DIR = Path(env_str("CF_OPT_WEB_DIR", str(Path(__file__).resolve().parent.parent / "web")))
+
+AUTH_ENV_PATH = Path(env_str("CF_OPT_AUTH_FILE", str(DATA_DIR / "auth.env")))
+HUB_SECRET = env_str("CF_OPT_HUB_SECRET")
+LOCAL_TOKEN_ONLY = env_bool("CF_OPT_LOCAL_TOKEN_ONLY", True)
+NODES_CONFIG_PATH = Path(env_str("CF_OPT_NODES_FILE", str(DATA_DIR / "nodes.json")))
+HUB_REPORT_URL = env_str("CF_OPT_HUB_URL")
+NODE_ID = env_str("CF_OPT_NODE_ID")
 
 BASE_DOMAIN = env_str("CF_OPT_BASE_DOMAIN", "example.com").lower().strip(".")
 TUNNEL_NAME = env_str("CF_OPT_TUNNEL_NAME", "nas-tunnel")
@@ -127,6 +138,8 @@ PROTECTED_HOSTS = {
     ).split(",")
     if h.strip()
 }
+if VERIFY_HOST.lower().startswith("cf-opt"):
+    PROTECTED_HOSTS.add(VERIFY_HOST.lower())
 
 MANAGED_HOSTS = [
     h.strip().lower()
@@ -245,15 +258,24 @@ class StateStore:
         action: str,
         detail: str,
         ok: bool = True,
+        actor: str = "",
     ) -> None:
-        entry = {
+        actor_clean = (actor or "").strip()
+        formatted_detail = (
+            f"[{actor_clean}] {detail}"
+            if actor_clean and not detail.startswith(f"[{actor_clean}]")
+            else detail
+        )
+        entry: Dict[str, Any] = {
             "ts": int(time.time()),
             "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
             "category": category,
             "action": action,
-            "detail": detail,
+            "detail": formatted_detail,
             "ok": ok,
         }
+        if actor_clean:
+            entry["actor"] = actor_clean
 
         def _append(s: Dict[str, Any]) -> None:
             hist: List[Dict[str, Any]] = s.setdefault("history", [])
@@ -263,15 +285,82 @@ class StateStore:
         self.update(_append)
 
 
+def ensure_hub_secret(auth_env_path: Optional[Path] = None) -> str:
+    global HUB_SECRET
+    path = auth_env_path or AUTH_ENV_PATH
+    lines: List[str] = []
+    file_secret = ""
+    found_idx: Optional[int] = None
+    if path.exists():
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            lines = []
+        for idx, raw in enumerate(lines):
+            s = raw.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            if k.strip() == "CF_OPT_HUB_SECRET":
+                found_idx = idx
+                file_secret = v.strip().strip('"').strip("'")
+                break
+
+    env_secret = env_str("CF_OPT_HUB_SECRET").strip()
+    secret = env_secret or file_secret or secrets.token_hex(32)
+
+    if not file_secret or (env_secret and file_secret != env_secret):
+        new_line = f"CF_OPT_HUB_SECRET={secret}"
+        if found_idx is not None:
+            lines[found_idx] = new_line
+        else:
+            lines.append(new_line)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        if not IS_WINDOWS:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+
+    os.environ["CF_OPT_HUB_SECRET"] = secret
+    HUB_SECRET = secret
+    return secret
+
+
+def _header_get(headers: Any, name: str) -> str:
+    if not headers:
+        return ""
+    if isinstance(headers, dict):
+        if name in headers:
+            return str(headers.get(name) or "")
+        low = name.lower()
+        for k, v in headers.items():
+            if str(k).lower() == low:
+                return str(v or "")
+        return ""
+    return str(headers.get(name, "") or "")
+
+
 class AuthManager:
     COOKIE_NAME = "cf_opt_session"
     TTL_SECONDS = 7 * 86400
+    HUB_CLOCK_SKEW_SEC = 60
+    HUB_NONCE_TTL_SEC = 120
+    HUB_NONCE_MAX_SIZE = 4096
+    LOGIN_WINDOW_SEC = 300
+    LOGIN_MAX_FAILURES = 5
+    LOGIN_LOCK_SEC = 300
 
     def __init__(
         self,
         password: str | None = None,
         token: str | None = None,
         cookie_secret: str | None = None,
+        hub_secret: str | None = None,
+        local_token_only: bool | None = None,
     ):
         self.password = (
             password if password is not None else env_str("CF_OPT_PASSWORD", "")
@@ -286,13 +375,31 @@ class AuthManager:
             self.cookie_secret = hashlib.sha256(
                 f"{self.password}:{self.token}:cf-opt".encode("utf-8")
             ).hexdigest()
+        self.hub_secret = (
+            hub_secret if hub_secret is not None else env_str("CF_OPT_HUB_SECRET", "")
+        ).strip()
+        self.local_token_only = (
+            env_bool("CF_OPT_LOCAL_TOKEN_ONLY", True)
+            if local_token_only is None
+            else bool(local_token_only)
+        )
+        self._nonce_lock = threading.Lock()
+        self._nonce_cache: Dict[str, int] = {}
+        self._login_lock = threading.Lock()
+        self._login_failures: Dict[str, List[float]] = {}
+        self._login_locked_until: Dict[str, float] = {}
 
     def verify_password(self, candidate: str) -> bool:
         if not self.password or not candidate:
             return False
         return hmac.compare_digest(candidate.encode("utf-8"), self.password.encode("utf-8"))
 
-    def verify_bearer(self, auth_header: str) -> bool:
+    def verify_bearer(self, auth_header: str, headers: Any = None) -> bool:
+        if self.local_token_only and headers is not None:
+            cf_ip = _header_get(headers, "CF-Connecting-IP").strip()
+            cf_ray = _header_get(headers, "CF-Ray").strip()
+            if cf_ip or cf_ray:
+                return False
         if not self.token or not auth_header:
             return False
         prefix = "Bearer "
@@ -300,6 +407,111 @@ class AuthManager:
             return False
         supplied = auth_header[len(prefix) :].strip()
         return hmac.compare_digest(supplied.encode("utf-8"), self.token.encode("utf-8"))
+
+    def has_hub_headers(self, headers: Any) -> bool:
+        return bool(
+            _header_get(headers, "X-CF-Hub-Sig").strip()
+            or _header_get(headers, "X-CF-Hub-Ts").strip()
+        )
+
+    def verify_hub_signature(
+        self,
+        headers: Any,
+        method: str,
+        path_with_query: str,
+        body_bytes: bytes = b"",
+        now_ts: int | None = None,
+    ) -> Tuple[bool, str]:
+        if not self.hub_secret:
+            return False, "unauthorized"
+        ts_str = _header_get(headers, "X-CF-Hub-Ts").strip()
+        nonce = _header_get(headers, "X-CF-Hub-Nonce").strip()
+        sig = _header_get(headers, "X-CF-Hub-Sig").strip()
+        if not ts_str or not nonce or not sig:
+            return False, "unauthorized"
+        try:
+            ts = int(ts_str)
+        except ValueError:
+            return False, "unauthorized"
+
+        body_hash = hashlib.sha256(body_bytes or b"").hexdigest()
+        canonical = f"{ts_str}\n{nonce}\n{method.upper()}\n{path_with_query}\n{body_hash}"
+        expected_sig = hmac.new(
+            self.hub_secret.encode("utf-8"),
+            canonical.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(sig.lower().encode("utf-8"), expected_sig.encode("utf-8")):
+            return False, "unauthorized"
+
+        now = int(time.time()) if now_ts is None else int(now_ts)
+        if abs(now - ts) > self.HUB_CLOCK_SKEW_SEC:
+            return False, "clock_skew"
+
+        with self._nonce_lock:
+            expired = [
+                k for k, v in self._nonce_cache.items() if abs(now - v) > self.HUB_NONCE_TTL_SEC
+            ]
+            for k in expired:
+                del self._nonce_cache[k]
+            if nonce in self._nonce_cache:
+                return False, "replay_detected"
+            if len(self._nonce_cache) >= self.HUB_NONCE_MAX_SIZE:
+                overflow = len(self._nonce_cache) - self.HUB_NONCE_MAX_SIZE + 1
+                oldest = sorted(self._nonce_cache.items(), key=lambda kv: kv[1])[:overflow]
+                for k, _ in oldest:
+                    del self._nonce_cache[k]
+            self._nonce_cache[nonce] = ts
+        return True, "ok"
+
+    def check_login_allowed(
+        self, ip: str, now_ts: float | None = None
+    ) -> Tuple[bool, int]:
+        key = (ip or "unknown").strip() or "unknown"
+        now = time.time() if now_ts is None else float(now_ts)
+        with self._login_lock:
+            locked_until = self._login_locked_until.get(key, 0.0)
+            if locked_until > now:
+                return False, max(1, math.ceil(locked_until - now))
+            if key in self._login_locked_until:
+                del self._login_locked_until[key]
+            return True, 0
+
+    def record_login_result(
+        self, ip: str, ok: bool, now_ts: float | None = None
+    ) -> None:
+        key = (ip or "unknown").strip() or "unknown"
+        now = time.time() if now_ts is None else float(now_ts)
+        with self._login_lock:
+            if ok:
+                self._login_failures.pop(key, None)
+                self._login_locked_until.pop(key, None)
+                return
+            fails = [
+                t
+                for t in self._login_failures.get(key, [])
+                if now - t <= self.LOGIN_WINDOW_SEC
+            ]
+            fails.append(now)
+            if len(fails) >= self.LOGIN_MAX_FAILURES:
+                self._login_locked_until[key] = now + self.LOGIN_LOCK_SEC
+                self._login_failures.pop(key, None)
+            else:
+                self._login_failures[key] = fails
+            if len(self._login_failures) > 1024:
+                stale = [
+                    k
+                    for k, ts_list in self._login_failures.items()
+                    if not ts_list or (now - ts_list[-1] > self.LOGIN_WINDOW_SEC)
+                ]
+                for k in stale:
+                    del self._login_failures[k]
+            if len(self._login_locked_until) > 1024:
+                stale_locks = [
+                    k for k, until in self._login_locked_until.items() if until <= now
+                ]
+                for k in stale_locks:
+                    del self._login_locked_until[k]
 
     def _sign(self, payload: str) -> str:
         return hmac.new(
@@ -342,8 +554,28 @@ class AuthManager:
         return False
 
     def is_authenticated(self, headers: Any) -> bool:
-        auth_h = headers.get("Authorization", "") if headers else ""
-        if self.verify_bearer(auth_h):
+        auth_h = _header_get(headers, "Authorization")
+        if self.verify_bearer(auth_h, headers=headers):
             return True
-        cookie_h = headers.get("Cookie", "") if headers else ""
+        cookie_h = _header_get(headers, "Cookie")
         return self.verify_session_cookie(cookie_h)
+
+    def verify_request(
+        self,
+        method: str,
+        path_with_query: str,
+        body_bytes: bytes,
+        headers: Any,
+        now_ts: int | None = None,
+    ) -> Tuple[bool, str]:
+        if self.has_hub_headers(headers):
+            return self.verify_hub_signature(
+                headers,
+                method,
+                path_with_query,
+                body_bytes=body_bytes,
+                now_ts=now_ts,
+            )
+        if self.is_authenticated(headers):
+            return True, "ok"
+        return False, "unauthorized"

@@ -13,8 +13,9 @@ from web import create_server
 
 
 def main() -> None:
+    hub_secret = config.ensure_hub_secret()
     store = config.StateStore(config.DATA_DIR / "state.json")
-    auth = config.AuthManager()
+    auth = config.AuthManager(hub_secret=hub_secret)
 
     if config.RUNTIME_MODE == "native":
         controller = NativeProcessController(

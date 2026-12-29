@@ -200,18 +200,34 @@ def ensure_auth_env() -> Tuple[Path, str]:
     state_dir.mkdir(parents=True, exist_ok=True)
     auth_file = state_dir / "auth.env"
     if auth_file.exists():
+        lines = auth_file.read_text(encoding="utf-8").splitlines()
         pwd = ""
-        for line in auth_file.read_text(encoding="utf-8").splitlines():
+        has_hub_secret = False
+        out_lines = []
+        for line in lines:
             if line.startswith("CF_OPT_PASSWORD="):
                 pwd = line.split("=", 1)[1].strip()
+            if line.startswith("CF_OPT_HUB_SECRET="):
+                val = line.split("=", 1)[1].strip()
+                if val:
+                    has_hub_secret = True
+                    out_lines.append(line)
+                continue
+            out_lines.append(line)
+        if not has_hub_secret:
+            out_lines.append(f"CF_OPT_HUB_SECRET={secrets.token_hex(32)}")
+            auth_file.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+            if os.name != "nt":
+                auth_file.chmod(0o600)
         return auth_file, pwd
 
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
     pwd = "".join(secrets.choice(alphabet) for _ in range(16))
     tok = secrets.token_hex(24)
     sec = secrets.token_hex(32)
+    hub_sec = secrets.token_hex(32)
     auth_file.write_text(
-        f"CF_OPT_PASSWORD={pwd}\nCF_OPT_TOKEN={tok}\nCF_OPT_COOKIE_SECRET={sec}\n",
+        f"CF_OPT_PASSWORD={pwd}\nCF_OPT_TOKEN={tok}\nCF_OPT_COOKIE_SECRET={sec}\nCF_OPT_HUB_SECRET={hub_sec}\n",
         encoding="utf-8",
     )
     if os.name != "nt":
@@ -674,11 +690,16 @@ def main() -> None:
         else:
             print("==> 提示：服务正在后台拉起，若 10 秒后仍未就绪请检查日志", file=sys.stderr)
 
+    auth_env_map = load_env_file(auth_file)
+    hub_secret = auth_env_map.get("CF_OPT_HUB_SECRET", "")
+
     print("\n================ 安装摘要 ================")
     print(f"  运行平台:   {os_name}/{arch} ({runtime_mode})")
     print(f"  隧道名称:   {tunnel_name}")
     print(f"  控制台入口: https://cf-opt.{domain} 或 http://127.0.0.1:{args.port}")
     print(f"  登录密码:   {pwd} (保存在 {auth_file})")
+    print(f"  节点 URL:   https://cf-opt.{domain}")
+    print(f"  Hub 密钥:   {hub_secret}")
     print(f"  CLI 命令:   {cli_path}")
     print(f"  服务状态:   {service_msg}")
     print("==========================================")

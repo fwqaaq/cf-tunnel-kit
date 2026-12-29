@@ -1,20 +1,110 @@
+import copy
 import ipaddress
+import secrets
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import config
 from dns_sync import sync_external_dns
 from eyeball_scanner import run_eyeball_scan, verify_eyeball_ip
 from routes_mgr import RoutesManager
 from service_discovery import discover_services
-from tunnel_mgr import TunnelManager
+from tunnel_mgr import VALID_IP_VERSIONS, VALID_PROTOCOLS, TunnelManager, validate_edge_endpoint
 from tunnel_scanner import (
     read_cloudflared_metrics,
     scan_tunnel_edges,
     select_best_edges,
     should_auto_switch,
 )
+
+
+class OperationTracker:
+    def __init__(self, max_size: int = 50, ttl_sec: int = 600):
+        self._lock = threading.Lock()
+        self._ops: Dict[str, Dict[str, Any]] = {}
+        self._max_size = max_size
+        self._ttl_sec = ttl_sec
+
+    def _prune_locked(self, now_ts: float) -> None:
+        expired = [
+            k
+            for k, v in self._ops.items()
+            if v.get("status") != "running" and (now_ts - float(v.get("updated_at", 0))) > self._ttl_sec
+        ]
+        for k in expired:
+            del self._ops[k]
+        while len(self._ops) > self._max_size:
+            finished = [
+                (k, float(v.get("updated_at", 0)))
+                for k, v in self._ops.items()
+                if v.get("status") != "running"
+            ]
+            if finished:
+                oldest_k = min(finished, key=lambda kv: kv[1])[0]
+            else:
+                oldest_k = min(self._ops.keys(), key=lambda k: float(self._ops[k].get("created_at", 0)))
+            del self._ops[oldest_k]
+
+    def submit(
+        self,
+        action: str,
+        fn: Callable[[], Dict[str, Any]],
+        delay_sec: float = 0.0,
+        actor: str = "",
+    ) -> str:
+        op_id = f"op_{int(time.time())}_{secrets.token_hex(4)}"
+        now_ts = time.time()
+        with self._lock:
+            self._prune_locked(now_ts)
+            self._ops[op_id] = {
+                "op_id": op_id,
+                "action": action,
+                "actor": actor,
+                "status": "running",
+                "created_at": now_ts,
+                "updated_at": now_ts,
+                "result": None,
+                "error": "",
+            }
+            self._prune_locked(now_ts)
+
+        def _runner() -> None:
+            if delay_sec > 0:
+                time.sleep(delay_sec)
+            try:
+                res = fn()
+                if not isinstance(res, dict):
+                    res = {"ok": bool(res), "value": res}
+                ok = bool(res.get("ok"))
+                status = "done" if ok else "failed"
+                err = "" if ok else str(res.get("error", "operation failed"))
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc)}
+                status = "failed"
+                err = str(exc)
+            done_ts = time.time()
+            with self._lock:
+                entry = self._ops.get(op_id)
+                if entry is not None:
+                    entry["status"] = status
+                    entry["updated_at"] = done_ts
+                    entry["result"] = copy.deepcopy(res)
+                    entry["error"] = err
+                self._prune_locked(done_ts)
+
+        t = threading.Thread(target=_runner, name=f"op-{op_id}", daemon=True)
+        t.start()
+        return op_id
+
+    def get(self, op_id: str) -> Optional[Dict[str, Any]]:
+        now_ts = time.time()
+        with self._lock:
+            self._prune_locked(now_ts)
+            entry = self._ops.get(op_id)
+            if entry is None:
+                return None
+            return copy.deepcopy(entry)
 
 
 class OptimizerEngine:
@@ -36,10 +126,23 @@ class OptimizerEngine:
             protected_hosts=config.PROTECTED_HOSTS,
             controller=tunnel_mgr.docker,
         )
+        self.ops = OperationTracker()
         self._eyeball_lock = threading.Lock()
         self._tunnel_lock = threading.Lock()
         self._stop = threading.Event()
         self._threads: List[threading.Thread] = []
+
+    def submit_async_op(
+        self,
+        action: str,
+        fn: Callable[[], Dict[str, Any]],
+        delay_sec: float = 0.2,
+        actor: str = "",
+    ) -> str:
+        return self.ops.submit(action=action, fn=fn, delay_sec=delay_sec, actor=actor)
+
+    def get_op(self, op_id: str) -> Optional[Dict[str, Any]]:
+        return self.ops.get(op_id)
 
     def get_managed_hosts(self) -> List[str]:
         seen: List[str] = []
@@ -65,9 +168,15 @@ class OptimizerEngine:
             "services": items,
         }
 
+    def precheck_upsert_route(self, **kwargs: Any) -> Dict[str, Any]:
+        return self.routes_mgr.precheck_upsert(**kwargs)
+
     def upsert_route(self, **kwargs: Any) -> Dict[str, Any]:
         with self._tunnel_lock:
             return self.routes_mgr.upsert_route(self.store, **kwargs)
+
+    def precheck_delete_route(self, **kwargs: Any) -> Dict[str, Any]:
+        return self.routes_mgr.precheck_delete(**kwargs)
 
     def delete_route(self, **kwargs: Any) -> Dict[str, Any]:
         with self._tunnel_lock:
@@ -296,6 +405,30 @@ class OptimizerEngine:
         )
         return {"ok": True, "mode": "auto", "active_ip": best["ip"] if best else ""}
 
+    def precheck_select_tunnel(
+        self,
+        mode: str,
+        edges: Optional[List[str]] = None,
+        protocol: Optional[str] = None,
+        ip_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if mode not in {"cf-default", "auto", "manual"}:
+            return {"ok": False, "error": f"invalid mode: {mode}"}
+        if protocol is not None and str(protocol).strip().lower() not in VALID_PROTOCOLS:
+            return {"ok": False, "error": f"invalid protocol: {protocol}"}
+        if ip_version is not None and str(ip_version).strip().lower() not in VALID_IP_VERSIONS:
+            return {"ok": False, "error": f"invalid ip_version: {ip_version}"}
+        if mode == "manual" and edges:
+            for e in edges:
+                es = str(e).strip()
+                if not es:
+                    continue
+                try:
+                    validate_edge_endpoint(es)
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+        return {"ok": True}
+
     def select_tunnel(
         self,
         mode: str,
@@ -303,6 +436,7 @@ class OptimizerEngine:
         protocol: Optional[str] = None,
         ip_version: Optional[str] = None,
         verify_timeout: int = 15,
+        actor: str = "",
     ) -> Dict[str, Any]:
         with self._tunnel_lock:
             snap = self.store.snapshot()
@@ -334,9 +468,10 @@ class OptimizerEngine:
                 edges=target_edges,
                 reason=reason,
                 verify_timeout=verify_timeout,
+                actor=actor,
             )
 
-    def update_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+    def update_settings(self, patch: Dict[str, Any], actor: str = "") -> Dict[str, Any]:
         def _apply(s: Dict[str, Any]) -> None:
             st = s["settings"]
             for key, lo, hi in (
@@ -361,7 +496,7 @@ class OptimizerEngine:
                         ds[k] = patch["dns_sync"][k]
 
         snap = self.store.update(_apply)
-        self.store.add_history("settings", "update", "更新定时调度与防抖策略", ok=True)
+        self.store.add_history("settings", "update", "更新定时调度与防抖策略", ok=True, actor=actor)
         return {"ok": True, "settings": snap["settings"]}
 
     def export_client_config(self, fmt: str) -> str:

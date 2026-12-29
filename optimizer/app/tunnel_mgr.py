@@ -142,16 +142,17 @@ class TunnelManager:
         reason: str,
         verify_timeout: int = 15,
         skip_http_check: bool = False,
+        actor: str = "",
     ) -> Dict[str, Any]:
         if mode not in {"auto", "manual", "cf-default"}:
             return {"ok": False, "rolled_back": False, "error": f"invalid mode: {mode}"}
 
-        effective_edges = (
-            []
-            if mode == "cf-default"
-            else [validate_edge_endpoint(e) for e in edges if e.strip()]
-        )
         try:
+            effective_edges = (
+                []
+                if mode == "cf-default"
+                else [validate_edge_endpoint(e) for e in edges if e.strip()]
+            )
             new_content = render_edge_env(protocol, ip_version, effective_edges)
         except ValueError as exc:
             return {"ok": False, "rolled_back": False, "error": str(exc)}
@@ -168,7 +169,7 @@ class TunnelManager:
         ok_restart, msg = self.docker.restart_container(self.container_name)
         if not ok_restart:
             self._rollback(prev_content)
-            store.add_history("tunnel", "rollback", f"restart failed ({msg}), restored backup", ok=False)
+            store.add_history("tunnel", "rollback", f"restart failed ({msg}), restored backup", ok=False, actor=actor)
             return {"ok": False, "rolled_back": True, "error": msg}
 
         deadline = time.monotonic() + verify_timeout
@@ -202,6 +203,7 @@ class TunnelManager:
                 "rollback",
                 f"切换失败（{err}），已自动回滚至上一次健康配置",
                 ok=False,
+                actor=actor,
             )
             return {
                 "ok": False,
@@ -230,6 +232,7 @@ class TunnelManager:
             "switch",
             f"[{mode}] proto={protocol} ip={ip_version} edges=[{edge_desc}] ({reason})",
             ok=True,
+            actor=actor,
         )
         return {
             "ok": True,
