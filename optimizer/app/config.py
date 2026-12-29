@@ -54,6 +54,7 @@ AUTH_ENV_PATH = Path(env_str("CF_OPT_AUTH_FILE", str(DATA_DIR / "auth.env")))
 HUB_SECRET = env_str("CF_OPT_HUB_SECRET")
 LOCAL_TOKEN_ONLY = env_bool("CF_OPT_LOCAL_TOKEN_ONLY", True)
 NODES_CONFIG_PATH = Path(env_str("CF_OPT_NODES_FILE", str(DATA_DIR / "nodes.json")))
+HUB_ENABLED = env_bool("CF_OPT_HUB_ENABLED", False)
 HUB_REPORT_URL = env_str("CF_OPT_HUB_URL")
 NODE_ID = env_str("CF_OPT_NODE_ID")
 

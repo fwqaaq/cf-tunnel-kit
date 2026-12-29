@@ -6,6 +6,7 @@ import threading
 import config
 from dns_server import PreferredDNSServer
 from engine import OptimizerEngine
+from hub import HubManager
 from routes_mgr import RoutesManager
 from runtime_ctrl import DockerController, NativeProcessController
 from tunnel_mgr import TunnelManager
@@ -50,6 +51,7 @@ def main() -> None:
         controller=controller,
     )
     engine = OptimizerEngine(store=store, tunnel_mgr=tunnel_mgr, routes_mgr=routes_mgr)
+    hub = HubManager()
 
     dns_srv = PreferredDNSServer(
         port=config.DNS_PORT,
@@ -59,7 +61,8 @@ def main() -> None:
     dns_srv.start()
     engine.start_schedulers()
 
-    http_srv = create_server(config.APP_PORT, auth, store, engine, web_dir=config.WEB_DIR)
+    http_srv = create_server(config.APP_PORT, auth, store, engine, web_dir=config.WEB_DIR, hub=hub)
+    hub.start()
     print(
         f"[cf-optimizer] Runtime={config.RUNTIME_MODE} ({platform.system()}) | "
         f"Web UI 0.0.0.0:{config.APP_PORT} | DNS UDP 0.0.0.0:{config.DNS_PORT} | "
@@ -78,6 +81,7 @@ def main() -> None:
     try:
         http_srv.serve_forever()
     finally:
+        hub.stop()
         engine.stop()
         dns_srv.stop()
         controller.stop()

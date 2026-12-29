@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -45,14 +46,22 @@ def load_token() -> str:
     return ""
 
 
-def call_api(method: str, path: str, body=None, timeout: float = 120.0):
+def resolve_api_path(path: str, node: str = "") -> str:
+    nid = (node or "").strip()
+    if nid and path.startswith("/api/") and not path.startswith("/api/hub/") and not path.startswith("/api/nodes/"):
+        return f"/api/nodes/{urllib.parse.quote(nid, safe='')}{path}"
+    return path
+
+
+def call_api(method: str, path: str, body=None, timeout: float = 120.0, node: str = ""):
     token = load_token()
     headers = {"Authorization": f"Bearer {token}"}
     data = None
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(BASE_URL + path, data=data, headers=headers, method=method)
+    eff_path = resolve_api_path(path, node=node)
+    req = urllib.request.Request(BASE_URL + eff_path, data=data, headers=headers, method=method)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -67,8 +76,9 @@ def call_api(method: str, path: str, body=None, timeout: float = 120.0):
             return err.code, {"ok": False, "error": raw}
 
 
-def cmd_status(_args):
-    code, res = call_api("GET", "/api/status", timeout=15)
+def cmd_status(args):
+    node = getattr(args, "node", "")
+    code, res = call_api("GET", "/api/status", timeout=15, node=node)
     if code != 200:
         print(f"ERROR ({code}): {res}", file=sys.stderr)
         sys.exit(1)
@@ -76,6 +86,8 @@ def cmd_status(_args):
     eb = st["eyeball"]
     tn = st["tunnel"]
     m = tn.get("live_metrics") or {}
+    if node:
+        print(f"[Node: {node}]")
     print("=== ① 访客端优选节点 (Eyeball IP) ===")
     print(f"  模式:     {eb.get('mode')}")
     print(f"  当前 IP:  {eb.get('active_ip') or '(未测速)'}  机房={eb.get('active_colo') or '-'}")
@@ -89,12 +101,14 @@ def cmd_status(_args):
 
 
 def cmd_scan(args):
+    node = getattr(args, "node", "")
     print(f"正在执行测速 ({args.target})，请稍候...")
     code, res = call_api(
         "POST",
         "/api/scan",
         {"target": args.target, "sync": True, "auto_switch": not args.no_switch},
         timeout=180,
+        node=node,
     )
     if code != 200:
         print(f"ERROR ({code}): {res}", file=sys.stderr)
@@ -115,20 +129,22 @@ def cmd_scan(args):
             print(f"\n[Eyeball IP] 跳过/错误: {e.get('error')}")
         else:
             print(f"\n[Eyeball IP] 验活通过 {e.get('verified', 0)}/{e.get('total', 0)} | 自动切换={e.get('switched')}")
-            _, st_res = call_api("GET", "/api/status", timeout=15)
+            _, st_res = call_api("GET", "/api/status", timeout=15, node=node)
             for c in (st_res["state"]["eyeball"].get("candidates") or [])[:10]:
                 mark = "OK" if c["ok"] else f"ERR({c['http_code']})"
                 print(f"  * {c['ip']:18s} colo={c['colo']:4s} {mark:7s} ttfb={c['ttfb_ms']:6.1f}ms speed={c['speed_mbps']:5.2f}MB/s")
 
 
 def cmd_use_eyeball(args):
+    node = getattr(args, "node", "")
     payload = {"mode": "auto"} if args.target == "auto" else {"mode": "manual", "ip": args.target}
-    code, res = call_api("POST", "/api/eyeball/select", payload, timeout=20)
+    code, res = call_api("POST", "/api/eyeball/select", payload, timeout=20, node=node)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     sys.exit(0 if code == 200 and res.get("ok") else 1)
 
 
 def cmd_use_tunnel(args):
+    node = getattr(args, "node", "")
     if args.target == "auto":
         payload = {"mode": "auto"}
     elif args.target in ("default", "cf-default"):
@@ -139,21 +155,23 @@ def cmd_use_tunnel(args):
         payload["protocol"] = args.protocol
     if args.ip_version:
         payload["ip_version"] = args.ip_version
-    code, res = call_api("POST", "/api/tunnel/select", payload, timeout=45)
+    code, res = call_api("POST", "/api/tunnel/select", payload, timeout=45, node=node)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     sys.exit(0 if code == 200 and res.get("ok") else 1)
 
 
 def cmd_export(args):
-    code, txt = call_api("GET", f"/api/export/{args.format}", timeout=10)
+    node = getattr(args, "node", "")
+    code, txt = call_api("GET", f"/api/export/{args.format}", timeout=10, node=node)
     if code != 200:
         print(f"ERROR ({code}): {txt}", file=sys.stderr)
         sys.exit(1)
     print(txt, end="")
 
 
-def cmd_routes_list(_args):
-    code, res = call_api("GET", "/api/routes", timeout=15)
+def cmd_routes_list(args):
+    node = getattr(args, "node", "")
+    code, res = call_api("GET", "/api/routes", timeout=15, node=node)
     if code != 200:
         print(f"ERROR ({code}): {res}", file=sys.stderr)
         sys.exit(1)
@@ -171,7 +189,8 @@ def cmd_routes_list(_args):
 
 
 def cmd_routes_discover(args):
-    code, res = call_api("GET", "/api/services/discover", timeout=15)
+    node = getattr(args, "node", "")
+    code, res = call_api("GET", "/api/services/discover", timeout=15, node=node)
     if code != 200:
         print(f"ERROR ({code}): {res}", file=sys.stderr)
         sys.exit(1)
@@ -185,6 +204,7 @@ def cmd_routes_discover(args):
 
 
 def cmd_routes_set(args):
+    node = getattr(args, "node", "")
     payload = {
         "hostname": args.hostname,
         "service": args.service,
@@ -194,59 +214,130 @@ def cmd_routes_set(args):
         "http_host_header": args.host_header or "",
         "confirm_protected": args.yes,
     }
-    code, res = call_api("POST", "/api/routes/upsert", payload, timeout=45)
+    code, res = call_api("POST", "/api/routes/upsert", payload, timeout=45, node=node)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     sys.exit(0 if code == 200 and res.get("ok") else 1)
 
 
 def cmd_routes_delete(args):
+    node = getattr(args, "node", "")
     code, res = call_api(
         "POST",
         "/api/routes/delete",
         {"hostname": args.hostname, "confirm_protected": args.yes},
         timeout=45,
+        node=node,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     sys.exit(0 if code == 200 and res.get("ok") else 1)
 
 
+def format_hub_overview_table(res: dict) -> str:
+    counts = res.get("counts") or {}
+    nodes = res.get("nodes") or []
+    lines = [
+        (
+            f"=== Hub 节点总览 (总计={counts.get('total', len(nodes))} | "
+            f"在线={counts.get('online', 0)} | 健康={counts.get('healthy', 0)} | "
+            f"降级={counts.get('degraded', 0)} | 离线={counts.get('offline', 0)}) ==="
+        )
+    ]
+    header = (
+        f"{'ID':12s} {'名称':14s} {'状态':12s} {'HA':5s} {'RTT(ms)':9s} "
+        f"{'优选 IP':18s} {'速度(MB/s)':11s} {'版本':10s}"
+    )
+    lines.append(header)
+    lines.append("-" * len(header))
+    for n in nodes:
+        nid = str(n.get("id") or "")[:12]
+        name = str(n.get("name") or nid)[:14]
+        health = str(n.get("health") or ("online" if n.get("online") else "offline"))[:12]
+        s = n.get("summary") or {}
+        ha_val = s.get("ha_connections")
+        ha_str = f"{ha_val}/4" if ha_val is not None else "-"
+        rtt_val = s.get("tunnel_rtt_ms")
+        rtt_str = f"{rtt_val:.1f}" if isinstance(rtt_val, (int, float)) else "-"
+        eb_ip = str(s.get("eyeball_ip") or "-")[:18]
+        spd_val = s.get("eyeball_speed_mbps")
+        spd_str = f"{spd_val:.2f}" if isinstance(spd_val, (int, float)) else "-"
+        app_ver = str(n.get("app_version") or "-")
+        api_ver = n.get("api_version")
+        ver_str = f"{app_ver}(v{api_ver})" if api_ver is not None else app_ver
+        lines.append(
+            f"{nid:12s} {name:14s} {health:12s} {ha_str:5s} {rtt_str:9s} "
+            f"{eb_ip:18s} {spd_str:11s} {ver_str:10s}"
+        )
+        if not n.get("online") and n.get("error"):
+            lines.append(f"  -> 离线原因: {n.get('error')}")
+    return "\n".join(lines)
+
+
+def cmd_hub(args):
+    hub_cmd = getattr(args, "hub_cmd", None)
+    if hub_cmd == "scan-all":
+        code, res = call_api(
+            "POST",
+            "/api/hub/scan_all",
+            {"target": args.target, "auto_switch": not args.no_switch},
+            timeout=30,
+        )
+        if code != 200:
+            print(f"ERROR ({code}): {res}", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    code, res = call_api("GET", "/api/hub/overview", timeout=15)
+    if code != 200:
+        print(f"ERROR ({code}): {res}", file=sys.stderr)
+        sys.exit(1)
+    if getattr(args, "json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(format_hub_overview_table(res))
+
+
 def main():
+    node_parent = argparse.ArgumentParser(add_help=False)
+    node_parent.add_argument("--node", default=argparse.SUPPRESS, help="通过 Hub 代理操作指定节点 ID")
+
     p = argparse.ArgumentParser(prog="cf-opt", description="Cloudflare Tunnel 双段优选与路由管理 CLI")
+    p.add_argument("--node", default="", help="通过 Hub 代理操作指定节点 ID")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    s_st = sub.add_parser("status", help="查看当前两段优选状态与实时 RTT")
+    s_st = sub.add_parser("status", parents=[node_parent], help="查看当前两段优选状态与实时 RTT")
     s_st.set_defaults(func=cmd_status)
 
-    s_sc = sub.add_parser("scan", help="立即执行测速")
+    s_sc = sub.add_parser("scan", parents=[node_parent], help="立即执行测速")
     s_sc.add_argument("target", nargs="?", default="all", choices=["all", "eyeball", "tunnel"])
     s_sc.add_argument("--no-switch", action="store_true", help="仅测速不触发自动切换")
     s_sc.set_defaults(func=cmd_scan)
 
-    s_eb = sub.add_parser("use-eyeball", help="手动锁定访客端优选 IP 或恢复 auto")
+    s_eb = sub.add_parser("use-eyeball", parents=[node_parent], help="手动锁定访客端优选 IP 或恢复 auto")
     s_eb.add_argument("target", help="IP 地址 或 auto")
     s_eb.set_defaults(func=cmd_use_eyeball)
 
-    s_tn = sub.add_parser("use-tunnel", help="手动锁定 Tunnel Edge 节点/协议或恢复 auto/cf-default")
+    s_tn = sub.add_parser("use-tunnel", parents=[node_parent], help="手动锁定 Tunnel Edge 节点/协议或恢复 auto/cf-default")
     s_tn.add_argument("target", help="逗号分隔 Edge IP (如 198.41.200.33:7844) 或 auto / cf-default")
     s_tn.add_argument("--protocol", choices=["auto", "quic", "http2"])
     s_tn.add_argument("--ip-version", choices=["auto", "4", "6"])
     s_tn.set_defaults(func=cmd_use_tunnel)
 
-    s_ex = sub.add_parser("export", help="导出客户端优选配置 (clash/surge/hosts)")
+    s_ex = sub.add_parser("export", parents=[node_parent], help="导出客户端优选配置 (clash/surge/hosts)")
     s_ex.add_argument("format", nargs="?", default="clash", choices=["clash", "surge", "hosts"])
     s_ex.set_defaults(func=cmd_export)
 
-    s_rt = sub.add_parser("routes", help="管理 Cloudflare Tunnel 域名路由 (hostname <-> service)")
+    s_rt = sub.add_parser("routes", parents=[node_parent], help="管理 Cloudflare Tunnel 域名路由 (hostname <-> service)")
     rt_sub = s_rt.add_subparsers(dest="routes_cmd", required=True)
 
-    rt_ls = rt_sub.add_parser("list", help="列出当前已生效路由")
+    rt_ls = rt_sub.add_parser("list", parents=[node_parent], help="列出当前已生效路由")
     rt_ls.set_defaults(func=cmd_routes_list)
 
-    rt_dc = rt_sub.add_parser("discover", help="扫描 NAS Docker 与宿主机监听服务")
+    rt_dc = rt_sub.add_parser("discover", parents=[node_parent], help="扫描 NAS Docker 与宿主机监听服务")
     rt_dc.add_argument("--all", action="store_true", help="包含敏感与其他端口")
     rt_dc.set_defaults(func=cmd_routes_discover)
 
-    rt_set = rt_sub.add_parser("set", help="新增或更新路由")
+    rt_set = rt_sub.add_parser("set", parents=[node_parent], help="新增或更新路由")
     rt_set.add_argument("hostname", help="子域名前缀或完整域名，如 app 或 app.example.com")
     rt_set.add_argument("service", help="目标服务 URL，如 http://127.0.0.1:8080")
     rt_set.add_argument("--no-dns", action="store_true", help="仅改本地 config.yml，不绑定 Cloudflare DNS")
@@ -256,10 +347,24 @@ def main():
     rt_set.add_argument("--yes", action="store_true", help="确认修改受保护路由")
     rt_set.set_defaults(func=cmd_routes_set)
 
-    rt_del = rt_sub.add_parser("delete", help="删除路由")
+    rt_del = rt_sub.add_parser("delete", parents=[node_parent], help="删除路由")
     rt_del.add_argument("hostname", help="要移除的完整域名")
     rt_del.add_argument("--yes", action="store_true", help="确认删除受保护路由")
     rt_del.set_defaults(func=cmd_routes_delete)
+
+    s_hub = sub.add_parser("hub", help="多节点 Hub 总览与批量操作")
+    s_hub.add_argument("--json", action="store_true", help="以 JSON 输出总览")
+    s_hub.set_defaults(func=cmd_hub)
+    hub_sub = s_hub.add_subparsers(dest="hub_cmd", required=False)
+
+    hub_ov = hub_sub.add_parser("overview", help="查看所有节点健康总览")
+    hub_ov.add_argument("--json", action="store_true", help="以 JSON 输出总览")
+    hub_ov.set_defaults(func=cmd_hub)
+
+    hub_sa = hub_sub.add_parser("scan-all", help="对所有在线节点并发触发测速")
+    hub_sa.add_argument("target", nargs="?", default="all", choices=["all", "eyeball", "tunnel"])
+    hub_sa.add_argument("--no-switch", action="store_true", help="仅测速不触发自动切换")
+    hub_sa.set_defaults(func=cmd_hub)
 
     args = p.parse_args()
     args.func(args)

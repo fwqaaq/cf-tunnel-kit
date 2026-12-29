@@ -5,12 +5,12 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 import config
 from engine import OptimizerEngine
-from routes_mgr import probe_service
+from routes_mgr import normalize_hostname, probe_service
 
 STATIC_ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -18,6 +18,280 @@ STATIC_ASSETS = {
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
 }
+
+BLOCKED_NODE_PROXY_PREFIXES = ("/api/hub", "/api/nodes", "/api/login", "/api/logout")
+
+
+def _json_response(status: int, payload: Dict[str, Any]) -> Tuple[int, str, bytes]:
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return status, "application/json; charset=utf-8", raw
+
+
+def _parse_json_bytes(raw: bytes) -> Dict[str, Any]:
+    if not raw:
+        return {}
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("json body must be an object")
+    return data
+
+
+def build_local_dispatcher(
+    store: config.StateStore,
+    engine: OptimizerEngine,
+    hub: Optional[Any] = None,
+):
+    def dispatch(
+        method: str,
+        path_with_query: str,
+        raw_body: bytes = b"",
+        actor: str = "",
+    ) -> Tuple[int, str, bytes]:
+        parsed = urlparse(path_with_query)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+        m = method.upper()
+
+        if m == "GET":
+            if path == "/api/status":
+                engine.refresh_live_metrics()
+                snap = store.snapshot()
+                ds = snap.get("settings", {}).get("dns_sync", {})
+                if ds.get("webhook_secret"):
+                    ds["webhook_secret"] = "***"
+                prot_hosts = (
+                    engine.routes_mgr.get_protected_hosts()
+                    if hasattr(engine.routes_mgr, "get_protected_hosts")
+                    else getattr(engine.routes_mgr, "protected_hosts", ())
+                )
+                return _json_response(
+                    200,
+                    {
+                        "ok": True,
+                        "app_version": config.APP_VERSION,
+                        "api_version": config.API_VERSION,
+                        "hub_enabled": bool(hub and hub.is_enabled()),
+                        "protected_hosts": sorted(prot_hosts),
+                        "managed_hosts": engine.get_managed_hosts(),
+                        "base_domain": getattr(engine.routes_mgr, "base_domain", config.BASE_DOMAIN),
+                        "tunnel_name": getattr(engine.routes_mgr, "tunnel_name", config.TUNNEL_NAME),
+                        "verify_host": getattr(engine.tunnel_mgr, "verify_host", config.VERIFY_HOST),
+                        "lan_ip": config.LAN_IP,
+                        "dns_port": config.DNS_PORT,
+                        "runtime": config.RUNTIME_MODE,
+                        "platform": platform.system(),
+                        "desktop_mode": config.DESKTOP_MODE,
+                        "state": snap,
+                    },
+                )
+
+            if path.startswith("/api/ops/"):
+                op_id = unquote(path[len("/api/ops/"):]).strip("/")
+                if not op_id or "/" in op_id:
+                    return _json_response(404, {"ok": False, "error": "operation not found"})
+                op = engine.get_op(op_id)
+                if op is None:
+                    return _json_response(404, {"ok": False, "error": f"operation not found: {op_id}"})
+                return _json_response(200, {"ok": True, **op})
+
+            if path == "/api/routes":
+                return _json_response(200, engine.list_routes())
+
+            if path == "/api/services/discover":
+                return _json_response(200, engine.discover_services())
+
+            if path.startswith("/api/export/"):
+                fmt = path.split("/")[-1]
+                if fmt not in {"hosts", "clash", "surge"}:
+                    return _json_response(404, {"ok": False, "error": "unknown export format"})
+                txt = engine.export_client_config(fmt)
+                return 200, "text/plain; charset=utf-8", txt.encode("utf-8")
+
+            return _json_response(404, {"ok": False, "error": "not found"})
+
+        if m == "POST":
+            is_async = query.get("async", [""])[0].strip().lower() in {"1", "true", "yes"}
+            try:
+                body = _parse_json_bytes(raw_body)
+            except Exception as exc:
+                return _json_response(400, {"ok": False, "error": f"invalid json: {exc}"})
+
+            if path == "/api/scan":
+                target = str(body.get("target") or "all").lower()
+                sync = bool(body.get("sync", False))
+                allow_auto = bool(body.get("auto_switch", True))
+                if target not in {"all", "eyeball", "tunnel"}:
+                    return _json_response(400, {"ok": False, "error": "target must be all|eyeball|tunnel"})
+
+                if sync:
+                    res: Dict[str, Any] = {"ok": True}
+                    if target in {"all", "tunnel"}:
+                        res["tunnel"] = engine.scan_tunnel(allow_auto_switch=allow_auto)
+                    if target in {"all", "eyeball"}:
+                        res["eyeball"] = engine.scan_eyeball(allow_auto_switch=allow_auto)
+                    return _json_response(200, res)
+
+                def _bg() -> None:
+                    if target in {"all", "tunnel"}:
+                        engine.scan_tunnel(allow_auto_switch=allow_auto)
+                    if target in {"all", "eyeball"}:
+                        engine.scan_eyeball(allow_auto_switch=allow_auto)
+
+                threading.Thread(target=_bg, daemon=True).start()
+                return _json_response(202, {"ok": True, "started": target})
+
+            if path == "/api/eyeball/select":
+                res = engine.select_eyeball(
+                    mode=str(body.get("mode") or "auto"),
+                    ip=str(body.get("ip") or ""),
+                )
+                return _json_response(200 if res.get("ok") else 400, res)
+
+            if path == "/api/tunnel/select":
+                edges = body.get("edges")
+                if isinstance(edges, str):
+                    edges = [e.strip() for e in edges.split(",") if e.strip()]
+                mode = str(body.get("mode") or "auto")
+                edges_list = edges if isinstance(edges, list) else None
+                protocol = body.get("protocol")
+                ip_version = body.get("ip_version")
+                verify_timeout = int(body.get("verify_timeout") or 15)
+
+                if is_async:
+                    pre = engine.precheck_select_tunnel(
+                        mode=mode,
+                        edges=edges_list,
+                        protocol=protocol,
+                        ip_version=ip_version,
+                    )
+                    if not pre.get("ok"):
+                        return _json_response(400, pre)
+                    op_id = engine.submit_async_op(
+                        "tunnel/select",
+                        lambda: engine.select_tunnel(
+                            mode=mode,
+                            edges=edges_list,
+                            protocol=protocol,
+                            ip_version=ip_version,
+                            verify_timeout=verify_timeout,
+                            actor=actor,
+                        ),
+                        delay_sec=0.2,
+                        actor=actor,
+                    )
+                    return _json_response(202, {"ok": True, "async": True, "op_id": op_id})
+
+                res = engine.select_tunnel(
+                    mode=mode,
+                    edges=edges_list,
+                    protocol=protocol,
+                    ip_version=ip_version,
+                    verify_timeout=verify_timeout,
+                    actor=actor,
+                )
+                return _json_response(200 if res.get("ok") else 400, res)
+
+            if path == "/api/settings":
+                res = engine.update_settings(body, actor=actor)
+                return _json_response(200, res)
+
+            if path == "/api/routes/probe":
+                res = probe_service(str(body.get("service") or ""))
+                return _json_response(200 if res.get("ok") else 400, res)
+
+            if path == "/api/routes/upsert":
+                hostname_raw = str(body.get("hostname") or "")
+                service_raw = str(body.get("service") or "")
+                orig_hostname = str(body.get("orig_hostname") or "")
+                bind_dns = bool(body.get("bind_dns", True))
+                overwrite_dns = bool(body.get("overwrite_dns", False))
+                no_tls_verify = bool(body.get("no_tls_verify", False))
+                http_host_header = str(body.get("http_host_header") or "")
+                confirm_protected = bool(body.get("confirm_protected", False))
+                verify_timeout = int(body.get("verify_timeout") or 15)
+
+                if is_async:
+                    pre = engine.precheck_upsert_route(
+                        hostname_raw=hostname_raw,
+                        service_raw=service_raw,
+                        orig_hostname=orig_hostname,
+                        no_tls_verify=no_tls_verify,
+                        http_host_header=http_host_header,
+                        confirm_protected=confirm_protected,
+                    )
+                    if not pre.get("ok"):
+                        return _json_response(400, pre)
+                    op_id = engine.submit_async_op(
+                        "routes/upsert",
+                        lambda: engine.upsert_route(
+                            hostname_raw=hostname_raw,
+                            service_raw=service_raw,
+                            orig_hostname=orig_hostname,
+                            bind_dns=bind_dns,
+                            overwrite_dns=overwrite_dns,
+                            no_tls_verify=no_tls_verify,
+                            http_host_header=http_host_header,
+                            confirm_protected=confirm_protected,
+                            verify_timeout=verify_timeout,
+                            actor=actor,
+                        ),
+                        delay_sec=0.2,
+                        actor=actor,
+                    )
+                    return _json_response(202, {"ok": True, "async": True, "op_id": op_id})
+
+                res = engine.upsert_route(
+                    hostname_raw=hostname_raw,
+                    service_raw=service_raw,
+                    orig_hostname=orig_hostname,
+                    bind_dns=bind_dns,
+                    overwrite_dns=overwrite_dns,
+                    no_tls_verify=no_tls_verify,
+                    http_host_header=http_host_header,
+                    confirm_protected=confirm_protected,
+                    verify_timeout=verify_timeout,
+                    actor=actor,
+                )
+                return _json_response(200 if res.get("ok") else 400, res)
+
+            if path == "/api/routes/delete":
+                hostname_raw = str(body.get("hostname") or "")
+                confirm_protected = bool(body.get("confirm_protected", False))
+                verify_timeout = int(body.get("verify_timeout") or 15)
+
+                if is_async:
+                    pre = engine.precheck_delete_route(
+                        hostname_raw=hostname_raw,
+                        confirm_protected=confirm_protected,
+                    )
+                    if not pre.get("ok"):
+                        return _json_response(400, pre)
+                    op_id = engine.submit_async_op(
+                        "routes/delete",
+                        lambda: engine.delete_route(
+                            hostname_raw=hostname_raw,
+                            confirm_protected=confirm_protected,
+                            verify_timeout=verify_timeout,
+                            actor=actor,
+                        ),
+                        delay_sec=0.2,
+                        actor=actor,
+                    )
+                    return _json_response(202, {"ok": True, "async": True, "op_id": op_id})
+
+                res = engine.delete_route(
+                    hostname_raw=hostname_raw,
+                    confirm_protected=confirm_protected,
+                    verify_timeout=verify_timeout,
+                    actor=actor,
+                )
+                return _json_response(200 if res.get("ok") else 400, res)
+
+            return _json_response(404, {"ok": False, "error": "not found"})
+
+        return _json_response(405, {"ok": False, "error": "method not allowed"})
+
+    return dispatch
 
 
 def create_server(
@@ -29,6 +303,9 @@ def create_server(
     hub: Optional[Any] = None,
 ) -> ThreadingHTTPServer:
     assets_root = web_dir or config.WEB_DIR
+    local_dispatch = build_local_dispatcher(store=store, engine=engine, hub=hub)
+    if hub is not None and hasattr(hub, "set_local_dispatch"):
+        hub.set_local_dispatch(local_dispatch)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -70,14 +347,6 @@ def create_server(
                 raise ValueError("body too large")
             return self.rfile.read(length)
 
-        def _parse_json_bytes(self, raw: bytes) -> Dict[str, Any]:
-            if not raw:
-                return {}
-            data = json.loads(raw.decode("utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("json body must be an object")
-            return data
-
         def _client_ip(self) -> str:
             cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
             if cf_ip:
@@ -113,6 +382,103 @@ def create_server(
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
             return False
 
+        def _require_admin_auth(self) -> bool:
+            if auth.has_hub_headers(self.headers):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": "hub endpoints require admin login"},
+                )
+                return False
+            return self._require_auth(raw_body=b"")
+
+        def _check_cross_node_route_conflict(
+            self,
+            node_id: str,
+            node: Dict[str, Any],
+            subpath: str,
+            raw_body: bytes,
+        ) -> Optional[str]:
+            if hub is None or subpath not in ("/api/routes/upsert", "/api/routes/delete"):
+                return None
+            try:
+                body = _parse_json_bytes(raw_body)
+            except Exception:
+                return None
+
+            candidates = []
+            for key in ("hostname", "orig_hostname"):
+                val = str(body.get(key) or "").strip()
+                if val:
+                    candidates.append(val)
+            if not candidates:
+                return None
+
+            base_domain = hub.poller.get_node_base_domain(node_id)
+            if not base_domain and node.get("public_url"):
+                pub_host = (urlparse(str(node.get("public_url"))).hostname or "").lower().rstrip(".")
+                if pub_host.count(".") >= 2:
+                    base_domain = pub_host.split(".", 1)[1]
+
+            for raw_host in candidates:
+                norm = ""
+                if base_domain:
+                    try:
+                        norm, _ = normalize_hostname(raw_host, base_domain)
+                    except ValueError:
+                        norm = raw_host.strip().lower().rstrip(".")
+                else:
+                    norm = raw_host.strip().lower().rstrip(".")
+                conflict_node = hub.registry.is_other_node_mgmt_host(node_id, norm)
+                if conflict_node:
+                    return f"拒绝跨节点操作管理域名 {norm}（属于节点 {conflict_node}）"
+            return None
+
+        def _handle_node_proxy(self, method: str, path: str, query: str, raw_body: bytes) -> None:
+            if hub is None:
+                self._send_json(404, {"ok": False, "error": "hub is not initialized"})
+                return
+
+            rest = path[len("/api/nodes/"):]
+            parts = rest.split("/", 1)
+            if len(parts) < 2 or not parts[0] or not parts[1]:
+                self._send_json(404, {"ok": False, "error": "invalid node proxy path"})
+                return
+
+            node_id = unquote(parts[0])
+            subpath = "/" + parts[1].lstrip("/")
+            if not subpath.startswith("/api/") or any(
+                subpath == p or subpath.startswith(p + "/") for p in BLOCKED_NODE_PROXY_PREFIXES
+            ):
+                self._send_json(403, {"ok": False, "error": f"forbidden proxy subpath: {subpath}"})
+                return
+
+            node = hub.registry.get_node(node_id)
+            if node is None:
+                self._send_json(404, {"ok": False, "error": f"node not found: {node_id}"})
+                return
+
+            if method == "POST":
+                conflict_msg = self._check_cross_node_route_conflict(node_id, node, subpath, raw_body)
+                if conflict_msg:
+                    self._send_json(403, {"ok": False, "error": conflict_msg})
+                    return
+
+            if node.get("mode") == "local":
+                target_path = f"{subpath}?{query}" if query else subpath
+                status, ctype, resp_bytes = local_dispatch(method, target_path, raw_body, "hub")
+                self._send_bytes(status, resp_bytes, ctype)
+                return
+
+            status, ctype, resp_bytes = hub.proxy.forward(
+                node=node,
+                method=method,
+                subpath=subpath,
+                query=query,
+                body_bytes=raw_body,
+                actor="hub",
+            )
+            self._send_bytes(status, resp_bytes, ctype)
+
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
@@ -144,78 +510,36 @@ def create_server(
                 )
                 return
 
+            if path.startswith("/api/hub/"):
+                if not self._require_admin_auth():
+                    return
+                if hub is None:
+                    self._send_json(404, {"ok": False, "error": "hub is not initialized"})
+                    return
+                if path == "/api/hub/overview":
+                    self._send_json(200, hub.get_overview())
+                    return
+                if path == "/api/hub/nodes":
+                    self._send_json(200, {"ok": True, "nodes": hub.registry.list_nodes(include_secret=False)})
+                    return
+                self._send_json(404, {"ok": False, "error": "not found"})
+                return
+
+            if path.startswith("/api/nodes/"):
+                if not self._require_admin_auth():
+                    return
+                self._handle_node_proxy("GET", path, parsed.query, b"")
+                return
+
             if not self._require_auth(raw_body=b""):
                 return
 
-            if path == "/api/status":
-                engine.refresh_live_metrics()
-                snap = store.snapshot()
-                ds = snap.get("settings", {}).get("dns_sync", {})
-                if ds.get("webhook_secret"):
-                    ds["webhook_secret"] = "***"
-                prot_hosts = (
-                    engine.routes_mgr.get_protected_hosts()
-                    if hasattr(engine.routes_mgr, "get_protected_hosts")
-                    else getattr(engine.routes_mgr, "protected_hosts", ())
-                )
-                self._send_json(
-                    200,
-                    {
-                        "ok": True,
-                        "app_version": config.APP_VERSION,
-                        "api_version": config.API_VERSION,
-                        "hub_enabled": bool(hub and hub.is_enabled()),
-                        "protected_hosts": sorted(prot_hosts),
-                        "managed_hosts": engine.get_managed_hosts(),
-                        "base_domain": config.BASE_DOMAIN,
-                        "tunnel_name": config.TUNNEL_NAME,
-                        "verify_host": config.VERIFY_HOST,
-                        "lan_ip": config.LAN_IP,
-                        "dns_port": config.DNS_PORT,
-                        "runtime": config.RUNTIME_MODE,
-                        "platform": platform.system(),
-                        "desktop_mode": config.DESKTOP_MODE,
-                        "state": snap,
-                    },
-                )
-                return
-
-            if path.startswith("/api/ops/"):
-                op_id = unquote(path[len("/api/ops/"):]).strip("/")
-                if not op_id or "/" in op_id:
-                    self._send_json(404, {"ok": False, "error": "operation not found"})
-                    return
-                op = engine.get_op(op_id)
-                if op is None:
-                    self._send_json(404, {"ok": False, "error": f"operation not found: {op_id}"})
-                    return
-                self._send_json(200, {"ok": True, **op})
-                return
-
-            if path == "/api/routes":
-                self._send_json(200, engine.list_routes())
-                return
-
-            if path == "/api/services/discover":
-                self._send_json(200, engine.discover_services())
-                return
-
-            if path.startswith("/api/export/"):
-                fmt = path.split("/")[-1]
-                if fmt not in {"hosts", "clash", "surge"}:
-                    self._send_json(404, {"ok": False, "error": "unknown export format"})
-                    return
-                txt = engine.export_client_config(fmt)
-                self._send_bytes(200, txt.encode("utf-8"), "text/plain; charset=utf-8")
-                return
-
-            self._send_json(404, {"ok": False, "error": "not found"})
+            status, ctype, resp_bytes = local_dispatch("GET", self.path, b"", self._request_actor())
+            self._send_bytes(status, resp_bytes, ctype)
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
-            query = parse_qs(parsed.query)
-            is_async = query.get("async", [""])[0].strip().lower() in {"1", "true", "yes"}
 
             if path == "/api/login":
                 client_ip = self._client_ip()
@@ -233,7 +557,7 @@ def create_server(
                     return
                 try:
                     raw_body = self._read_raw_body()
-                    body = self._parse_json_bytes(raw_body)
+                    body = _parse_json_bytes(raw_body)
                 except Exception as exc:
                     self._send_json(400, {"ok": False, "error": f"invalid json: {exc}"})
                     return
@@ -264,6 +588,76 @@ def create_server(
                 )
                 return
 
+            if path.startswith("/api/hub/") or path.startswith("/api/nodes/"):
+                if not self._require_admin_auth():
+                    return
+                try:
+                    raw_body = self._read_raw_body()
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": f"invalid body: {exc}"})
+                    return
+
+                if path.startswith("/api/nodes/"):
+                    self._handle_node_proxy("POST", path, parsed.query, raw_body)
+                    return
+
+                if hub is None:
+                    self._send_json(404, {"ok": False, "error": "hub is not initialized"})
+                    return
+
+                try:
+                    body = _parse_json_bytes(raw_body)
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": f"invalid json: {exc}"})
+                    return
+
+                if path == "/api/hub/nodes/upsert":
+                    try:
+                        node = hub.upsert_node(body)
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    threading.Thread(
+                        target=lambda: hub.poller.probe_node(node["id"]),
+                        daemon=True,
+                    ).start()
+                    self._send_json(200, {"ok": True, "node": node})
+                    return
+
+                if path == "/api/hub/nodes/delete":
+                    node_id = str(body.get("id") or "").strip()
+                    if not node_id:
+                        self._send_json(400, {"ok": False, "error": "missing node id"})
+                        return
+                    if not hub.delete_node(node_id):
+                        self._send_json(404, {"ok": False, "error": f"node not found: {node_id}"})
+                        return
+                    self._send_json(200, {"ok": True, "id": node_id})
+                    return
+
+                if path == "/api/hub/nodes/test":
+                    try:
+                        res = hub.test_node(body)
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/hub/scan_all":
+                    target = str(body.get("target") or "all").lower()
+                    auto_switch = bool(body.get("auto_switch", True))
+                    try:
+                        res = hub.scan_all(target=target, auto_switch=auto_switch, actor="hub")
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(200, res)
+                    return
+
+                self._send_json(404, {"ok": False, "error": "not found"})
+                return
+
             if auth.has_hub_headers(self.headers):
                 try:
                     raw_body = self._read_raw_body()
@@ -272,209 +666,16 @@ def create_server(
                     return
                 if not self._require_auth(raw_body=raw_body):
                     return
-                try:
-                    body = self._parse_json_bytes(raw_body)
-                except Exception as exc:
-                    self._send_json(400, {"ok": False, "error": f"invalid json: {exc}"})
-                    return
             else:
                 if not self._require_auth(raw_body=b""):
                     return
                 try:
                     raw_body = self._read_raw_body()
-                    body = self._parse_json_bytes(raw_body)
                 except Exception as exc:
-                    self._send_json(400, {"ok": False, "error": f"invalid json: {exc}"})
+                    self._send_json(400, {"ok": False, "error": f"invalid body: {exc}"})
                     return
 
-            actor = self._request_actor()
-
-            if path == "/api/scan":
-                target = str(body.get("target") or "all").lower()
-                sync = bool(body.get("sync", False))
-                allow_auto = bool(body.get("auto_switch", True))
-                if target not in {"all", "eyeball", "tunnel"}:
-                    self._send_json(400, {"ok": False, "error": "target must be all|eyeball|tunnel"})
-                    return
-
-                if sync:
-                    res: Dict[str, Any] = {"ok": True}
-                    if target in {"all", "tunnel"}:
-                        res["tunnel"] = engine.scan_tunnel(allow_auto_switch=allow_auto)
-                    if target in {"all", "eyeball"}:
-                        res["eyeball"] = engine.scan_eyeball(allow_auto_switch=allow_auto)
-                    self._send_json(200, res)
-                    return
-
-                def _bg() -> None:
-                    if target in {"all", "tunnel"}:
-                        engine.scan_tunnel(allow_auto_switch=allow_auto)
-                    if target in {"all", "eyeball"}:
-                        engine.scan_eyeball(allow_auto_switch=allow_auto)
-
-                threading.Thread(target=_bg, daemon=True).start()
-                self._send_json(202, {"ok": True, "started": target})
-                return
-
-            if path == "/api/eyeball/select":
-                res = engine.select_eyeball(
-                    mode=str(body.get("mode") or "auto"),
-                    ip=str(body.get("ip") or ""),
-                )
-                self._send_json(200 if res.get("ok") else 400, res)
-                return
-
-            if path == "/api/tunnel/select":
-                edges = body.get("edges")
-                if isinstance(edges, str):
-                    edges = [e.strip() for e in edges.split(",") if e.strip()]
-                mode = str(body.get("mode") or "auto")
-                edges_list = edges if isinstance(edges, list) else None
-                protocol = body.get("protocol")
-                ip_version = body.get("ip_version")
-                verify_timeout = int(body.get("verify_timeout") or 15)
-
-                if is_async:
-                    pre = engine.precheck_select_tunnel(
-                        mode=mode,
-                        edges=edges_list,
-                        protocol=protocol,
-                        ip_version=ip_version,
-                    )
-                    if not pre.get("ok"):
-                        self._send_json(400, pre)
-                        return
-                    op_id = engine.submit_async_op(
-                        "tunnel/select",
-                        lambda: engine.select_tunnel(
-                            mode=mode,
-                            edges=edges_list,
-                            protocol=protocol,
-                            ip_version=ip_version,
-                            verify_timeout=verify_timeout,
-                            actor=actor,
-                        ),
-                        delay_sec=0.2,
-                        actor=actor,
-                    )
-                    self._send_json(202, {"ok": True, "async": True, "op_id": op_id})
-                    return
-
-                res = engine.select_tunnel(
-                    mode=mode,
-                    edges=edges_list,
-                    protocol=protocol,
-                    ip_version=ip_version,
-                    verify_timeout=verify_timeout,
-                    actor=actor,
-                )
-                self._send_json(200 if res.get("ok") else 400, res)
-                return
-
-            if path == "/api/settings":
-                res = engine.update_settings(body, actor=actor)
-                self._send_json(200, res)
-                return
-
-            if path == "/api/routes/probe":
-                res = probe_service(str(body.get("service") or ""))
-                self._send_json(200 if res.get("ok") else 400, res)
-                return
-
-            if path == "/api/routes/upsert":
-                hostname_raw = str(body.get("hostname") or "")
-                service_raw = str(body.get("service") or "")
-                orig_hostname = str(body.get("orig_hostname") or "")
-                bind_dns = bool(body.get("bind_dns", True))
-                overwrite_dns = bool(body.get("overwrite_dns", False))
-                no_tls_verify = bool(body.get("no_tls_verify", False))
-                http_host_header = str(body.get("http_host_header") or "")
-                confirm_protected = bool(body.get("confirm_protected", False))
-                verify_timeout = int(body.get("verify_timeout") or 15)
-
-                if is_async:
-                    pre = engine.precheck_upsert_route(
-                        hostname_raw=hostname_raw,
-                        service_raw=service_raw,
-                        orig_hostname=orig_hostname,
-                        no_tls_verify=no_tls_verify,
-                        http_host_header=http_host_header,
-                        confirm_protected=confirm_protected,
-                    )
-                    if not pre.get("ok"):
-                        self._send_json(400, pre)
-                        return
-                    op_id = engine.submit_async_op(
-                        "routes/upsert",
-                        lambda: engine.upsert_route(
-                            hostname_raw=hostname_raw,
-                            service_raw=service_raw,
-                            orig_hostname=orig_hostname,
-                            bind_dns=bind_dns,
-                            overwrite_dns=overwrite_dns,
-                            no_tls_verify=no_tls_verify,
-                            http_host_header=http_host_header,
-                            confirm_protected=confirm_protected,
-                            verify_timeout=verify_timeout,
-                            actor=actor,
-                        ),
-                        delay_sec=0.2,
-                        actor=actor,
-                    )
-                    self._send_json(202, {"ok": True, "async": True, "op_id": op_id})
-                    return
-
-                res = engine.upsert_route(
-                    hostname_raw=hostname_raw,
-                    service_raw=service_raw,
-                    orig_hostname=orig_hostname,
-                    bind_dns=bind_dns,
-                    overwrite_dns=overwrite_dns,
-                    no_tls_verify=no_tls_verify,
-                    http_host_header=http_host_header,
-                    confirm_protected=confirm_protected,
-                    verify_timeout=verify_timeout,
-                    actor=actor,
-                )
-                self._send_json(200 if res.get("ok") else 400, res)
-                return
-
-            if path == "/api/routes/delete":
-                hostname_raw = str(body.get("hostname") or "")
-                confirm_protected = bool(body.get("confirm_protected", False))
-                verify_timeout = int(body.get("verify_timeout") or 15)
-
-                if is_async:
-                    pre = engine.precheck_delete_route(
-                        hostname_raw=hostname_raw,
-                        confirm_protected=confirm_protected,
-                    )
-                    if not pre.get("ok"):
-                        self._send_json(400, pre)
-                        return
-                    op_id = engine.submit_async_op(
-                        "routes/delete",
-                        lambda: engine.delete_route(
-                            hostname_raw=hostname_raw,
-                            confirm_protected=confirm_protected,
-                            verify_timeout=verify_timeout,
-                            actor=actor,
-                        ),
-                        delay_sec=0.2,
-                        actor=actor,
-                    )
-                    self._send_json(202, {"ok": True, "async": True, "op_id": op_id})
-                    return
-
-                res = engine.delete_route(
-                    hostname_raw=hostname_raw,
-                    confirm_protected=confirm_protected,
-                    verify_timeout=verify_timeout,
-                    actor=actor,
-                )
-                self._send_json(200 if res.get("ok") else 400, res)
-                return
-
-            self._send_json(404, {"ok": False, "error": "not found"})
+            status, ctype, resp_bytes = local_dispatch("POST", self.path, raw_body, self._request_actor())
+            self._send_bytes(status, resp_bytes, ctype)
 
     return ThreadingHTTPServer(("0.0.0.0", port), Handler)
