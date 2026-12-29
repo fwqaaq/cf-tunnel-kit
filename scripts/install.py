@@ -249,6 +249,14 @@ def load_env_file(path: Path) -> Dict[str, str]:
     return out
 
 
+def resolve_mgmt_host(os_name: str, domain: str, mgmt_sub: str = "") -> str:
+    sub = (mgmt_sub or "").strip().lower()
+    if sub:
+        return sub if "." in sub else f"{sub}.{domain}"
+    default_sub = "cf-opt-win" if os_name == "windows" else "cf-opt"
+    return f"{default_sub}.{domain}"
+
+
 def write_project_env(
     os_name: str,
     runtime_mode: str,
@@ -259,6 +267,9 @@ def write_project_env(
     port: int,
     dns_port: int,
     managed_hosts: List[str],
+    mgmt_host: str = "",
+    hub_url: str = "",
+    node_id: str = "",
 ) -> Path:
     env_path = ROOT_DIR / ".env"
     uid = os.getuid() if hasattr(os, "getuid") else 1000
@@ -272,6 +283,11 @@ def write_project_env(
         except Exception:
             pass
 
+    eff_mgmt = (mgmt_host or "").strip().lower() or resolve_mgmt_host(os_name, domain)
+    protected = [eff_mgmt]
+    if os_name != "windows":
+        protected.append(f"ssh.{domain}")
+
     lines = [
         f"CF_OPT_RUNTIME={runtime_mode}",
         f"CF_OPT_DESKTOP_MODE={'1' if (runtime_mode == 'docker' and os_name != 'linux') else '0'}",
@@ -282,11 +298,15 @@ def write_project_env(
         f"CF_OPT_TUNNEL_NAME={tunnel_name}",
         f"CF_OPT_VERIFY_HOST={verify_host}",
         f"CF_OPT_MANAGED_HOSTS={','.join(managed_hosts)}",
-        f"CF_OPT_PROTECTED_HOSTS=cf-opt.{domain},ssh.{domain}",
+        f"CF_OPT_PROTECTED_HOSTS={','.join(protected)}",
         f"CF_OPT_LAN_IP={lan_ip}",
         f"CF_OPT_PORT={port}",
         f"CF_OPT_DNS_PORT={dns_port}",
     ]
+    if hub_url.strip():
+        lines.append(f"CF_OPT_HUB_URL={hub_url.strip().rstrip('/')}")
+    if node_id.strip():
+        lines.append(f"CF_OPT_NODE_ID={node_id.strip()}")
     env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     if os.name != "nt":
         env_path.chmod(0o600)
@@ -575,12 +595,62 @@ def wait_healthz(port: int, timeout: int = 20) -> bool:
     return False
 
 
+def format_install_summary(
+    os_name: str,
+    arch: str,
+    runtime_mode: str,
+    tunnel_name: str,
+    domain: str,
+    mgmt_host: str,
+    port: int,
+    pwd: str,
+    auth_file: Path,
+    hub_secret: str,
+    cli_path: Path,
+    service_msg: str,
+    hub_url: str = "",
+    node_id: str = "",
+) -> str:
+    node_url = f"https://{mgmt_host}"
+    suggested_node_id = (node_id or "").strip() or ("win" if os_name == "windows" else os_name)
+    suggested_hub_url = (hub_url or "").strip() or f"https://cf-opt-oracle.{domain}"
+    hb_status = (
+        f"已配置 (CF_OPT_HUB_URL={hub_url}, CF_OPT_NODE_ID={suggested_node_id}, 每30s上报 /api/hub/heartbeat)"
+        if (hub_url.strip() and node_id.strip())
+        else "未启用（如需单向心跳，请在 .env 或启动环境中设置以下变量后重启服务）"
+    )
+    lines = [
+        "",
+        "================ 安装摘要 ================",
+        f"  运行平台:   {os_name}/{arch} ({runtime_mode})",
+        f"  隧道名称:   {tunnel_name}",
+        f"  管理子域:   {mgmt_host}",
+        f"  控制台入口: {node_url} 或 http://127.0.0.1:{port}",
+        f"  登录密码:   {pwd} (保存在 {auth_file})",
+        f"  CLI 命令:   {cli_path}",
+        f"  服务状态:   {service_msg}",
+        "------------ Hub 纳管所需信息 ------------",
+        f"  Node URL:   {node_url}",
+        f"  Secret:     {hub_secret}",
+        f"  单向心跳:   {hb_status}",
+        f"    CF_OPT_HUB_URL={suggested_hub_url}",
+        f"    CF_OPT_NODE_ID={suggested_node_id}",
+        f"    CF_OPT_HUB_SECRET={hub_secret}  (已自动写入 {auth_file}，无需重复填写)",
+        "    # 配置后 Agent 每 30s 向 Hub POST /api/hub/heartbeat 发送 HMAC 签名状态快照",
+        "==========================================",
+    ]
+    return "\n".join(lines)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="cf-tunnel-kit 全平台一键安装与引导工具 (Linux / macOS / Windows)")
     parser.add_argument("--step", default="all", choices=["all", "fetch", "login", "setup", "service"], help="分步执行阶段（默认 all）")
     parser.add_argument("--mode", default="auto", choices=["auto", "native", "docker"], help="运行模式：Linux 默认 docker，macOS/Windows 默认 native")
     parser.add_argument("--domain", default="", help="托管在 Cloudflare 的主域名（如 example.com）")
     parser.add_argument("--tunnel", default="", help="隧道名称（默认 nas-tunnel / desktop-tunnel）")
+    parser.add_argument("--mgmt-sub", default="", help="管理控制台子域名（Windows 默认 cf-opt-win，其他平台默认 cf-opt）")
+    parser.add_argument("--hub-url", default="", help="可选：Hub 管理地址（设置后启用每 30s 单向心跳，如 https://cf-opt-oracle.example.com）")
+    parser.add_argument("--node-id", default="", help="可选：本节点在 Hub 中的 ID（与 --hub-url 配合启用单向心跳）")
     parser.add_argument("--lan-ip", default="", help="本机局域网 IP（默认自动探测）")
     parser.add_argument("--nas-port", default="5666", help="首个默认暴露服务端口（如 fnOS 5666 或本地 Web 8080）")
     parser.add_argument("--routes", default="", help="逗号分隔的初始路由，格式 sub=url，如 nas=http://127.0.0.1:5666,app=http://127.0.0.1:8080")
@@ -623,6 +693,7 @@ def main() -> None:
 
     default_tunnel = f"{os_name}-tunnel" if os_name != "linux" else "nas-tunnel"
     tunnel_name = args.tunnel.strip() or default_tunnel
+    mgmt_host = resolve_mgmt_host(os_name, domain, args.mgmt_sub)
     lan_ip = args.lan_ip.strip() or detect_lan_ip()
 
     svc_host = "host.docker.internal" if (runtime_mode == "docker" and os_name != "linux") else "127.0.0.1"
@@ -638,13 +709,13 @@ def main() -> None:
     else:
         if os_name == "linux":
             routes.append((f"nas.{domain}", f"http://{svc_host}:{args.nas_port}"))
-        routes.append((f"cf-opt.{domain}", f"http://127.0.0.1:{args.port}"))
+        routes.append((mgmt_host, f"http://127.0.0.1:{args.port}"))
         if os_name != "windows":
             routes.append((f"ssh.{domain}", f"ssh://{svc_host}:22"))
 
-    # Ensure cf-opt.<domain> is always routed
-    if not any(h == f"cf-opt.{domain}" for h, _ in routes):
-        routes.append((f"cf-opt.{domain}", f"http://127.0.0.1:{args.port}"))
+    # Ensure management subdomain is always routed
+    if not any(h == mgmt_host for h, _ in routes):
+        routes.append((mgmt_host, f"http://127.0.0.1:{args.port}"))
 
     verify_host = routes[0][0]
     managed_hosts = [h for h, _ in routes]
@@ -660,6 +731,9 @@ def main() -> None:
         port=args.port,
         dns_port=args.dns_port,
         managed_hosts=managed_hosts,
+        mgmt_host=mgmt_host,
+        hub_url=args.hub_url,
+        node_id=args.node_id,
     )
 
     if args.step == "all":
@@ -693,16 +767,24 @@ def main() -> None:
     auth_env_map = load_env_file(auth_file)
     hub_secret = auth_env_map.get("CF_OPT_HUB_SECRET", "")
 
-    print("\n================ 安装摘要 ================")
-    print(f"  运行平台:   {os_name}/{arch} ({runtime_mode})")
-    print(f"  隧道名称:   {tunnel_name}")
-    print(f"  控制台入口: https://cf-opt.{domain} 或 http://127.0.0.1:{args.port}")
-    print(f"  登录密码:   {pwd} (保存在 {auth_file})")
-    print(f"  节点 URL:   https://cf-opt.{domain}")
-    print(f"  Hub 密钥:   {hub_secret}")
-    print(f"  CLI 命令:   {cli_path}")
-    print(f"  服务状态:   {service_msg}")
-    print("==========================================")
+    print(
+        format_install_summary(
+            os_name=os_name,
+            arch=arch,
+            runtime_mode=runtime_mode,
+            tunnel_name=tunnel_name,
+            domain=domain,
+            mgmt_host=mgmt_host,
+            port=args.port,
+            pwd=pwd,
+            auth_file=auth_file,
+            hub_secret=hub_secret,
+            cli_path=cli_path,
+            service_msg=service_msg,
+            hub_url=args.hub_url,
+            node_id=args.node_id,
+        )
+    )
 
 
 if __name__ == "__main__":

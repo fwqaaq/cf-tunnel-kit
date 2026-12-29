@@ -437,6 +437,7 @@ class HubPoller:
         poll_interval_sec: float = 10.0,
         offline_interval_sec: float = 30.0,
         max_workers: int = 8,
+        heartbeat_ttl_sec: float = 90.0,
     ):
         self.registry = registry
         self.proxy = proxy
@@ -444,6 +445,7 @@ class HubPoller:
         self.poll_interval_sec = float(poll_interval_sec)
         self.offline_interval_sec = float(offline_interval_sec)
         self.max_workers = max(1, int(max_workers))
+        self.heartbeat_ttl_sec = max(1.0, float(heartbeat_ttl_sec))
 
         self._lock = threading.RLock()
         self._cache: Dict[str, Dict[str, Any]] = {}
@@ -516,6 +518,9 @@ class HubPoller:
             prev = self._cache.get(nid, {})
             prev_last_seen = prev.get("last_seen_at")
             prev_failures = int(prev.get("consecutive_failures", 0))
+            prev_hb_at = prev.get("last_heartbeat_at")
+            prev_hb_mono = prev.get("last_heartbeat_mono")
+            prev_hb_sent = prev.get("heartbeat_sent_at")
 
             if status_code == 200 and parsed is not None and parsed.get("ok") and "state" in parsed:
                 entry = {
@@ -526,6 +531,9 @@ class HubPoller:
                     "last_poll_at": now_ts,
                     "last_poll_mono": t0,
                     "last_seen_at": now_ts,
+                    "last_heartbeat_at": prev_hb_at,
+                    "last_heartbeat_mono": prev_hb_mono,
+                    "heartbeat_sent_at": prev_hb_sent,
                     "consecutive_failures": 0,
                     "status": parsed,
                 }
@@ -545,11 +553,77 @@ class HubPoller:
                     "last_poll_at": now_ts,
                     "last_poll_mono": t0,
                     "last_seen_at": prev_last_seen,
+                    "last_heartbeat_at": prev_hb_at,
+                    "last_heartbeat_mono": prev_hb_mono,
+                    "heartbeat_sent_at": prev_hb_sent,
                     "consecutive_failures": prev_failures + 1,
                     "status": prev.get("status"),
                 }
             self._cache[nid] = entry
             return deepcopy(entry)
+
+    def record_heartbeat(
+        self,
+        node_id: str,
+        payload: Dict[str, Any],
+        now_ts: Optional[int] = None,
+        now_mono: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        ts = int(time.time()) if now_ts is None else int(now_ts)
+        mono = time.monotonic() if now_mono is None else float(now_mono)
+        hb_status = {
+            "ok": True,
+            "app_version": payload.get("app_version"),
+            "api_version": payload.get("api_version"),
+            "managed_hosts": payload.get("managed_hosts") if isinstance(payload.get("managed_hosts"), list) else [],
+            "base_domain": payload.get("base_domain") or "",
+            "tunnel_name": payload.get("tunnel_name") or "",
+            "verify_host": payload.get("verify_host") or "",
+            "lan_ip": payload.get("lan_ip") or "",
+            "dns_port": payload.get("dns_port"),
+            "runtime": payload.get("runtime") or "",
+            "platform": payload.get("platform") or "",
+            "desktop_mode": bool(payload.get("desktop_mode", False)),
+            "state": payload.get("state") if isinstance(payload.get("state"), dict) else {},
+        }
+        with self._lock:
+            prev = deepcopy(self._cache.get(node_id, {}))
+            prev_online = bool(prev.get("online"))
+            entry = {
+                "online": prev_online,
+                "http_status": prev.get("http_status", 200 if prev_online else 0),
+                "error": prev.get("error", ""),
+                "mgmt_rtt_ms": prev.get("mgmt_rtt_ms"),
+                "last_poll_at": prev.get("last_poll_at"),
+                "last_poll_mono": prev.get("last_poll_mono", 0.0),
+                "last_seen_at": ts,
+                "last_heartbeat_at": ts,
+                "last_heartbeat_mono": mono,
+                "heartbeat_sent_at": payload.get("sent_at"),
+                "consecutive_failures": prev.get("consecutive_failures", 0),
+                "status": prev.get("status") if (prev_online and not hb_status["state"]) else hb_status,
+            }
+            self._cache[node_id] = entry
+        return {
+            "node_id": node_id,
+            "received_at": ts,
+            "heartbeat_sent_at": payload.get("sent_at"),
+        }
+
+    def is_heartbeat_fresh(
+        self,
+        cached: Optional[Dict[str, Any]],
+        now_mono: Optional[float] = None,
+        now_ts: Optional[int] = None,
+    ) -> bool:
+        if not cached or not cached.get("last_heartbeat_at"):
+            return False
+        hb_mono = cached.get("last_heartbeat_mono")
+        if hb_mono is not None:
+            cur_mono = time.monotonic() if now_mono is None else float(now_mono)
+            return (cur_mono - float(hb_mono)) <= self.heartbeat_ttl_sec
+        cur_ts = int(time.time()) if now_ts is None else int(now_ts)
+        return (cur_ts - int(cached["last_heartbeat_at"])) <= self.heartbeat_ttl_sec
 
     def poll_once(self, force: bool = False) -> None:
         nodes = self.registry.list_nodes(include_secret=True)
@@ -624,10 +698,14 @@ class HubPoller:
             return bool(cached.get("online")), int(cached.get("last_poll_at") or 0)
 
     @staticmethod
-    def _derive_health(node: Dict[str, Any], cached: Optional[Dict[str, Any]]) -> str:
+    def _derive_health(
+        node: Dict[str, Any],
+        cached: Optional[Dict[str, Any]],
+        heartbeat_fresh: bool = False,
+    ) -> str:
         if not node.get("enabled", True):
             return "offline"
-        if not cached or not cached.get("last_poll_at"):
+        if not cached or (not cached.get("last_poll_at") and not cached.get("last_heartbeat_at")):
             return "offline"
         if not cached.get("online"):
             http_status = int(cached.get("http_status") or 0)
@@ -636,6 +714,8 @@ class HubPoller:
                 return "clock_skew"
             if http_status == 401:
                 return "auth_error"
+            if heartbeat_fresh:
+                return "tunnel_down"
             return "offline"
 
         status = cached.get("status") or {}
@@ -660,26 +740,33 @@ class HubPoller:
         with self._lock:
             cache_snap = deepcopy(self._cache)
 
+        now_mono = time.monotonic()
+        now_ts = int(time.time())
         items: List[Dict[str, Any]] = []
         online_cnt = 0
         healthy_cnt = 0
         degraded_cnt = 0
+        tunnel_down_cnt = 0
         offline_cnt = 0
 
         for node in nodes:
             nid = str(node.get("id") or "")
             cached = cache_snap.get(nid)
             online = bool(cached and cached.get("online"))
-            health = self._derive_health(node, cached)
+            hb_fresh = bool(node.get("enabled", True) and self.is_heartbeat_fresh(cached, now_mono=now_mono, now_ts=now_ts))
+            process_online = bool(online or hb_fresh)
+            health = self._derive_health(node, cached, heartbeat_fresh=hb_fresh)
 
             if online:
                 online_cnt += 1
-            else:
+            elif not hb_fresh:
                 offline_cnt += 1
             if health == "healthy":
                 healthy_cnt += 1
-            elif health in ("degraded", "tunnel_down"):
+            elif health == "degraded":
                 degraded_cnt += 1
+            elif health == "tunnel_down":
+                tunnel_down_cnt += 1
 
             status = (cached.get("status") if cached else None) or {}
             state = status.get("state") or {}
@@ -689,7 +776,7 @@ class HubPoller:
 
             app_version = status.get("app_version")
             api_version = status.get("api_version")
-            version_ok = bool(online and api_version == config.API_VERSION)
+            version_ok = bool(process_online and api_version == config.API_VERSION)
 
             summary = {
                 "ha_connections": live.get("ha_connections"),
@@ -716,10 +803,14 @@ class HubPoller:
                 {
                     **node,
                     "online": online,
+                    "process_online": process_online,
+                    "heartbeat_fresh": hb_fresh,
                     "health": health,
                     "mgmt_rtt_ms": cached.get("mgmt_rtt_ms") if cached else None,
                     "last_seen_at": cached.get("last_seen_at") if cached else None,
                     "last_poll_at": cached.get("last_poll_at") if cached else None,
+                    "last_heartbeat_at": cached.get("last_heartbeat_at") if cached else None,
+                    "heartbeat_sent_at": cached.get("heartbeat_sent_at") if cached else None,
                     "app_version": app_version,
                     "api_version": api_version,
                     "version_ok": version_ok,
@@ -730,12 +821,13 @@ class HubPoller:
 
         return {
             "ok": True,
-            "generated_at": int(time.time()),
+            "generated_at": now_ts,
             "counts": {
                 "total": len(items),
                 "online": online_cnt,
                 "healthy": healthy_cnt,
                 "degraded": degraded_cnt,
+                "tunnel_down": tunnel_down_cnt,
                 "offline": offline_cnt,
             },
             "nodes": items,
@@ -750,6 +842,7 @@ class HubManager:
         enabled: Optional[bool] = None,
         poll_interval_sec: float = 10.0,
         offline_interval_sec: float = 30.0,
+        heartbeat_ttl_sec: float = 90.0,
     ):
         self.registry = NodeRegistry(nodes_path=nodes_path)
         self.proxy = HubProxyClient()
@@ -761,7 +854,11 @@ class HubManager:
             local_dispatch=local_dispatch,
             poll_interval_sec=poll_interval_sec,
             offline_interval_sec=offline_interval_sec,
+            heartbeat_ttl_sec=heartbeat_ttl_sec,
         )
+
+    def record_heartbeat(self, node_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self.poller.record_heartbeat(node_id=node_id, payload=payload)
 
     def set_local_dispatch(self, fn: LocalDispatchFn) -> None:
         self.local_dispatch = fn

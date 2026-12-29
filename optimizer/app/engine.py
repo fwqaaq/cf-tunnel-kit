@@ -1,9 +1,16 @@
 import copy
+import hashlib
+import hmac
 import ipaddress
+import json
+import platform
 import secrets
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+import urllib.error
+import urllib.request
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import config
 from dns_sync import sync_external_dns
@@ -113,6 +120,10 @@ class OptimizerEngine:
         store: config.StateStore,
         tunnel_mgr: TunnelManager,
         routes_mgr: Optional[RoutesManager] = None,
+        hub_url: Optional[str] = None,
+        node_id: Optional[str] = None,
+        hub_secret: Optional[str] = None,
+        heartbeat_interval_sec: float = 30.0,
     ):
         self.store = store
         self.tunnel_mgr = tunnel_mgr
@@ -131,6 +142,11 @@ class OptimizerEngine:
         self._tunnel_lock = threading.Lock()
         self._stop = threading.Event()
         self._threads: List[threading.Thread] = []
+        self.hub_url = (config.HUB_REPORT_URL if hub_url is None else str(hub_url)).strip().rstrip("/")
+        self.node_id = (config.NODE_ID if node_id is None else str(node_id)).strip()
+        self._hub_secret_override = hub_secret
+        self.heartbeat_interval_sec = max(0.05, float(heartbeat_interval_sec))
+        self._heartbeat_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def submit_async_op(
         self,
@@ -182,12 +198,97 @@ class OptimizerEngine:
         with self._tunnel_lock:
             return self.routes_mgr.delete_route(self.store, **kwargs)
 
+    def is_heartbeat_enabled(self) -> bool:
+        return bool(self.hub_url and self.node_id)
+
+    def _resolve_hub_secret(self) -> str:
+        if self._hub_secret_override is not None:
+            return str(self._hub_secret_override).strip()
+        return str(config.HUB_SECRET or "").strip()
+
+    def build_heartbeat_payload(self) -> Dict[str, Any]:
+        self.refresh_live_metrics()
+        snap = self.store.snapshot()
+        ds = snap.get("settings", {}).get("dns_sync")
+        if isinstance(ds, dict) and ds.get("webhook_secret"):
+            ds["webhook_secret"] = "***"
+        return {
+            "node_id": self.node_id,
+            "sent_at": int(time.time()),
+            "app_version": config.APP_VERSION,
+            "api_version": config.API_VERSION,
+            "managed_hosts": self.get_managed_hosts(),
+            "base_domain": getattr(self.routes_mgr, "base_domain", config.BASE_DOMAIN),
+            "tunnel_name": getattr(self.routes_mgr, "tunnel_name", config.TUNNEL_NAME),
+            "verify_host": getattr(self.tunnel_mgr, "verify_host", config.VERIFY_HOST),
+            "lan_ip": config.LAN_IP,
+            "dns_port": config.DNS_PORT,
+            "runtime": config.RUNTIME_MODE,
+            "platform": platform.system(),
+            "desktop_mode": config.DESKTOP_MODE,
+            "state": snap,
+        }
+
+    def _sign_heartbeat_headers(
+        self,
+        secret: str,
+        path_with_query: str,
+        body_bytes: bytes,
+        ts: Optional[int] = None,
+        nonce: Optional[str] = None,
+    ) -> Dict[str, str]:
+        req_ts = int(time.time()) if ts is None else int(ts)
+        req_nonce = nonce or secrets.token_hex(16)
+        body_hash = hashlib.sha256(body_bytes or b"").hexdigest()
+        canonical = f"{req_ts}\n{req_nonce}\nPOST\n{path_with_query}\n{body_hash}"
+        sig = hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+        return {
+            "X-CF-Hub-Ts": str(req_ts),
+            "X-CF-Hub-Nonce": req_nonce,
+            "X-CF-Hub-Sig": sig,
+            "X-CF-Hub-Actor": f"agent:{self.node_id}",
+            "Content-Type": "application/json; charset=utf-8",
+            "Connection": "close",
+            "User-Agent": f"cf-opt-agent/{config.APP_VERSION}",
+        }
+
+    def send_heartbeat_once(self, timeout: float = 5.0) -> Tuple[bool, str]:
+        if not self.is_heartbeat_enabled():
+            return False, "heartbeat_disabled"
+        secret = self._resolve_hub_secret()
+        if not secret:
+            return False, "missing_hub_secret"
+        target_url = f"{self.hub_url}/api/hub/heartbeat"
+        parsed_path = urlparse(target_url).path or "/api/hub/heartbeat"
+        payload = self.build_heartbeat_payload()
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = self._sign_heartbeat_headers(secret=secret, path_with_query=parsed_path, body_bytes=body_bytes)
+        req = urllib.request.Request(target_url, data=body_bytes, headers=headers, method="POST")
+        try:
+            with self._heartbeat_opener.open(req, timeout=timeout) as resp:
+                resp.read()
+                if 200 <= resp.status < 300:
+                    return True, "ok"
+                return False, f"http_{resp.status}"
+        except urllib.error.HTTPError as exc:
+            try:
+                exc.read()
+            except Exception:
+                pass
+            return False, f"http_{exc.code}"
+        except Exception as exc:
+            return False, str(exc)
+
     def start_schedulers(self) -> None:
         t1 = threading.Thread(target=self._tunnel_loop, name="tunnel-sched", daemon=True)
         t2 = threading.Thread(target=self._eyeball_loop, name="eyeball-sched", daemon=True)
         t1.start()
         t2.start()
         self._threads = [t1, t2]
+        if self.is_heartbeat_enabled():
+            t3 = threading.Thread(target=self._heartbeat_loop, name="hub-heartbeat", daemon=True)
+            t3.start()
+            self._threads.append(t3)
 
     def stop(self) -> None:
         self._stop.set()
@@ -583,3 +684,12 @@ class OptimizerEngine:
             if int(time.time()) - last >= interval:
                 self.scan_eyeball(allow_auto_switch=True)
             self._stop.wait(60)
+
+    def _heartbeat_loop(self) -> None:
+        self._stop.wait(1.0)
+        while not self._stop.is_set():
+            try:
+                self.send_heartbeat_once()
+            except Exception:
+                pass
+            self._stop.wait(self.heartbeat_interval_sec)

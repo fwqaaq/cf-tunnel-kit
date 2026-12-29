@@ -262,15 +262,15 @@ function renderHubNav(){
   const counts = (HUB_OVERVIEW && HUB_OVERVIEW.counts) || {};
   const ovDot = ovBtn.querySelector('.dot');
   if(ovDot){
-    const allOk = (counts.total || 0) > 0 && (counts.offline || 0) === 0 && (counts.degraded || 0) === 0;
-    ovDot.className = allOk ? 'dot' : ((counts.online || 0) > 0 ? 'dot warn' : 'dot off');
+    const allOk = (counts.total || 0) > 0 && (counts.offline || 0) === 0 && (counts.degraded || 0) === 0 && (counts.tunnel_down || 0) === 0;
+    ovDot.className = allOk ? 'dot' : (((counts.online || 0) > 0 || (counts.tunnel_down || 0) > 0) ? 'dot warn' : 'dot off');
   }
 
   const nodes = (HUB_OVERVIEW && HUB_OVERVIEW.nodes) || [];
   document.getElementById('hubNodePills').innerHTML = nodes.map(n=>{
     const active = VIEW_MODE === 'node' && CURRENT_NODE === n.id;
-    const dotCls = n.health === 'healthy' ? 'dot' : (n.health === 'degraded' ? 'dot warn' : 'dot off');
-    const tag = !n.enabled ? '停用' : (n.online ? '' : '离线');
+    const dotCls = n.health === 'healthy' ? 'dot' : ((n.health === 'degraded' || n.health === 'tunnel_down') ? 'dot warn' : 'dot off');
+    const tag = !n.enabled ? '停用' : (n.online ? '' : (n.health === 'tunnel_down' ? '隧道中断' : '离线'));
     return `<button class="node-pill ${active ? 'active' : ''}" type="button" onclick="switchNode('${esc(n.id)}')">
       <span class="${dotCls}"></span>
       <span>${esc(n.name || n.id)}</span>
@@ -284,7 +284,7 @@ function renderActiveNodeBanner(){
   const nodes = (HUB_OVERVIEW && HUB_OVERVIEW.nodes) || [];
   const node = nodes.find(n => n.id === CURRENT_NODE);
   const dotCls = node
-    ? (node.health === 'healthy' ? 'dot' : (node.health === 'degraded' ? 'dot warn' : 'dot off'))
+    ? (node.health === 'healthy' ? 'dot' : ((node.health === 'degraded' || node.health === 'tunnel_down') ? 'dot warn' : 'dot off'))
     : 'dot warn';
   document.getElementById('bannerDot').className = dotCls;
   document.getElementById('bannerNodeName').textContent = node
@@ -298,7 +298,8 @@ function renderActiveNodeBanner(){
     if(node.summary && node.summary.tunnel_name) metaParts.push(`隧道:${node.summary.tunnel_name}`);
     if(node.mgmt_rtt_ms != null) metaParts.push(`管理RTT:${node.mgmt_rtt_ms}ms`);
     if(node.app_version) metaParts.push(`v${node.app_version}`);
-    if(!node.online && node.error) metaParts.push(`状态异常:${node.error}`);
+    if(!node.online && node.heartbeat_fresh) metaParts.push('进程在线(心跳正常)/隧道中断');
+    else if(!node.online && node.error) metaParts.push(`状态异常:${node.error}`);
   } else if(DATA){
     metaParts.push(DATA.base_domain || '');
     metaParts.push(`隧道:${DATA.tunnel_name || 'tunnel'}`);
@@ -306,7 +307,7 @@ function renderActiveNodeBanner(){
   document.getElementById('bannerNodeMeta').textContent = metaParts.filter(Boolean).join(' · ') || '连接中...';
 
   const warnEl = document.getElementById('bannerVersionWarn');
-  if(node && node.online && node.version_ok === false){
+  if(node && (node.online || node.process_online) && node.version_ok === false){
     warnEl.textContent = `版本提示: Agent v${node.app_version || '?'} / API v${node.api_version || '?'}`;
     warnEl.classList.remove('hidden');
   } else {
@@ -348,11 +349,11 @@ function renderHubOverview(){
 
   const dot = document.getElementById('healthDot');
   if(VIEW_MODE === 'overview'){
-    dot.className = ((c.total || 0) > 0 && (c.offline || 0) === 0 && (c.degraded || 0) === 0)
+    dot.className = ((c.total || 0) > 0 && (c.offline || 0) === 0 && (c.degraded || 0) === 0 && (c.tunnel_down || 0) === 0)
       ? 'dot'
-      : ((c.online || 0) > 0 ? 'dot warn' : 'dot off');
+      : (((c.online || 0) > 0 || (c.tunnel_down || 0) > 0) ? 'dot warn' : 'dot off');
     document.getElementById('subtitle').textContent =
-      `多节点统一控制台 · 共 ${c.total || 0} 个节点（在线 ${c.online || 0} / 健康 ${c.healthy || 0} / 降级 ${c.degraded || 0} / 离线 ${c.offline || 0}）`;
+      `多节点统一控制台 · 共 ${c.total || 0} 个节点（在线 ${c.online || 0} / 健康 ${c.healthy || 0} / 降级 ${c.degraded || 0} / 隧道中断 ${c.tunnel_down || 0} / 离线 ${c.offline || 0}）`;
   }
 
   document.getElementById('hubStatsGrid').innerHTML = `
@@ -360,33 +361,46 @@ function renderHubOverview(){
     <div class="hub-stat-card"><label>当前在线</label><span style="color:var(--ok)">${c.online ?? 0}</span></div>
     <div class="hub-stat-card"><label>全链路健康</label><span style="color:var(--ok)">${c.healthy ?? 0}</span></div>
     <div class="hub-stat-card"><label>链路降级</label><span style="color:var(--warn)">${c.degraded ?? 0}</span></div>
-    <div class="hub-stat-card"><label>节点离线</label><span style="color:var(--err)">${c.offline ?? 0}</span></div>
+    <div class="hub-stat-card"><label>隧道中断</label><span style="color:var(--warn)">${c.tunnel_down ?? 0}</span></div>
+    <div class="hub-stat-card"><label>整机离线</label><span style="color:var(--err)">${c.offline ?? 0}</span></div>
   `;
 
   const nodes = HUB_OVERVIEW.nodes || [];
   document.getElementById('hubNodeGrid').innerHTML = nodes.length ? nodes.map(n=>{
     const s = n.summary || {};
-    const cardCls = n.health === 'offline' ? 'offline' : (n.health === 'degraded' ? 'degraded' : '');
-    const dotCls = n.health === 'healthy' ? 'dot' : (n.health === 'degraded' ? 'dot warn' : 'dot off');
+    const procOnline = Boolean(n.online || n.process_online);
+    const cardCls = n.health === 'offline' ? 'offline' : ((n.health === 'degraded' || n.health === 'tunnel_down') ? 'degraded' : '');
+    const dotCls = n.health === 'healthy' ? 'dot' : ((n.health === 'degraded' || n.health === 'tunnel_down') ? 'dot warn' : 'dot off');
     const healthBadge = n.health === 'healthy'
       ? '<span class="badge ok">健康</span>'
-      : (n.health === 'degraded' ? '<span class="badge warn">降级</span>' : '<span class="badge err">离线</span>');
+      : (n.health === 'degraded'
+        ? '<span class="badge warn">降级</span>'
+        : (n.health === 'tunnel_down'
+          ? '<span class="badge warn">隧道中断</span>'
+          : (n.health === 'clock_skew'
+            ? '<span class="badge err">时钟偏移</span>'
+            : (n.health === 'auth_error' ? '<span class="badge err">鉴权失败</span>' : '<span class="badge err">整机离线</span>'))));
+    const hbBadge = (!n.online && n.heartbeat_fresh)
+      ? '<span class="badge ok" title="单向心跳正常">进程在线</span>'
+      : '';
     const modeBadge = `<span class="badge">${n.mode === 'local' ? 'LOCAL' : 'REMOTE'}</span>`;
-    const verBadge = (n.online && n.version_ok === false)
+    const verBadge = (procOnline && n.version_ok === false)
       ? `<span class="badge warn" title="Agent 与 Hub API 版本不一致">v${esc(n.app_version || '?')}</span>`
       : '';
     const ebTxt = s.eyeball_ip
       ? `${esc(s.eyeball_ip)}${s.eyeball_colo ? ` (${esc(s.eyeball_colo)})` : ''}`
-      : (n.online ? '待测速' : '--');
+      : (procOnline ? '待测速' : '--');
     const ebPerf = s.eyeball_ttfb_ms != null
       ? `${s.eyeball_ttfb_ms}ms / ${s.eyeball_speed_mbps ?? '--'}MB/s`
       : '--';
-    const tnTxt = n.online
+    const tnTxt = procOnline
       ? `${s.tunnel_ha_connections ?? 0}/4 · ${s.tunnel_rtt_ms != null ? s.tunnel_rtt_ms + 'ms' : (s.tunnel_protocol || 'auto')}`
       : '--';
     const routesTxt = n.online
       ? `${s.routes_count ?? 0} 条 · 管理RTT ${n.mgmt_rtt_ms != null ? n.mgmt_rtt_ms + 'ms' : '--'}`
-      : (n.error ? `异常: ${esc(n.error)}` : '离线');
+      : (n.heartbeat_fresh
+        ? `进程在线 · 心跳 ${fmtTs(n.last_heartbeat_at)} · 公网隧道不可达`
+        : (n.error ? `异常: ${esc(n.error)}` : '整机离线'));
     const scanningTxt = (s.eyeball_scanning || s.tunnel_scanning)
       ? '<span class="badge auto">测速中</span>'
       : '';
@@ -399,7 +413,7 @@ function renderHubOverview(){
           <span class="sub mono">${esc(n.id)}</span>
         </div>
         <div class="row" style="gap:4px">
-          ${scanningTxt}${verBadge}${modeBadge}${healthBadge}
+          ${scanningTxt}${hbBadge}${verBadge}${modeBadge}${healthBadge}
         </div>
       </div>
       <div class="sub" style="margin-bottom:8px">

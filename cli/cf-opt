@@ -239,7 +239,8 @@ def format_hub_overview_table(res: dict) -> str:
         (
             f"=== Hub 节点总览 (总计={counts.get('total', len(nodes))} | "
             f"在线={counts.get('online', 0)} | 健康={counts.get('healthy', 0)} | "
-            f"降级={counts.get('degraded', 0)} | 离线={counts.get('offline', 0)}) ==="
+            f"降级={counts.get('degraded', 0)} | 隧道中断={counts.get('tunnel_down', 0)} | "
+            f"离线={counts.get('offline', 0)}) ==="
         )
     ]
     header = (
@@ -267,8 +268,11 @@ def format_hub_overview_table(res: dict) -> str:
             f"{nid:12s} {name:14s} {health:12s} {ha_str:5s} {rtt_str:9s} "
             f"{eb_ip:18s} {spd_str:11s} {ver_str:10s}"
         )
-        if not n.get("online") and n.get("error"):
-            lines.append(f"  -> 离线原因: {n.get('error')}")
+        if not n.get("online"):
+            if n.get("heartbeat_fresh"):
+                lines.append("  -> 进程在线 (单向心跳正常，公网隧道不可达)")
+            elif n.get("error"):
+                lines.append(f"  -> 离线原因: {n.get('error')}")
     return "\n".join(lines)
 
 

@@ -588,6 +588,48 @@ def create_server(
                 )
                 return
 
+            if path == "/api/hub/heartbeat":
+                if hub is None:
+                    self._send_json(404, {"ok": False, "error": "hub is not initialized"})
+                    return
+                try:
+                    raw_body = self._read_raw_body()
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": f"invalid body: {exc}"})
+                    return
+                try:
+                    body = _parse_json_bytes(raw_body)
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": f"invalid json: {exc}"})
+                    return
+                node_id = str(body.get("node_id") or "").strip()
+                if not node_id:
+                    self._send_json(400, {"ok": False, "error": "missing node_id"})
+                    return
+                node = hub.registry.get_node(node_id)
+                if node is None:
+                    self._send_json(404, {"ok": False, "error": f"node not found: {node_id}"})
+                    return
+                node_secret = str(node.get("secret") or "")
+                if not node_secret and node.get("mode") == "local":
+                    node_secret = auth.hub_secret
+                ok, err = auth.verify_hub_signature(
+                    self.headers,
+                    "POST",
+                    self.path,
+                    raw_body,
+                    secret=node_secret,
+                )
+                if not ok:
+                    self._send_json(401, {"ok": False, "error": err})
+                    return
+                if not node.get("enabled", True):
+                    self._send_json(403, {"ok": False, "error": "node disabled"})
+                    return
+                res = hub.record_heartbeat(node_id, body)
+                self._send_json(200, {"ok": True, **res})
+                return
+
             if path.startswith("/api/hub/") or path.startswith("/api/nodes/"):
                 if not self._require_admin_auth():
                     return

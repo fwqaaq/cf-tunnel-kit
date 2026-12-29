@@ -422,8 +422,10 @@ class AuthManager:
         path_with_query: str,
         body_bytes: bytes = b"",
         now_ts: int | None = None,
+        secret: str | None = None,
     ) -> Tuple[bool, str]:
-        if not self.hub_secret:
+        signing_secret = self.hub_secret if secret is None else str(secret or "")
+        if not signing_secret:
             return False, "unauthorized"
         ts_str = _header_get(headers, "X-CF-Hub-Ts").strip()
         nonce = _header_get(headers, "X-CF-Hub-Nonce").strip()
@@ -438,7 +440,7 @@ class AuthManager:
         body_hash = hashlib.sha256(body_bytes or b"").hexdigest()
         canonical = f"{ts_str}\n{nonce}\n{method.upper()}\n{path_with_query}\n{body_hash}"
         expected_sig = hmac.new(
-            self.hub_secret.encode("utf-8"),
+            signing_secret.encode("utf-8"),
             canonical.encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()

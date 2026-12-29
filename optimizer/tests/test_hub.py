@@ -27,6 +27,13 @@ from routes_mgr import RoutesManager  # noqa: E402
 from tunnel_mgr import TunnelManager  # noqa: E402
 from web import create_server  # noqa: E402
 
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / "scripts"
+if not SCRIPTS_DIR.exists():
+    SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+import install as installer  # noqa: E402
+
 
 class _FakeDocker:
     def __init__(self):
@@ -48,6 +55,9 @@ def _make_engine(
     base_domain: str,
     tunnel_name: str,
     protected_hosts=None,
+    hub_url=None,
+    node_id=None,
+    hub_secret=None,
 ) -> tuple[config.StateStore, OptimizerEngine]:
     cfg_dir = root / "cfg"
     cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -85,7 +95,14 @@ def _make_engine(
         dns_router=lambda _b, _c, _t, _h, _ov: (True, "CNAME ok"),
         remote_syncer=lambda _cert, _c: (True, "synced"),
     )
-    eng = OptimizerEngine(store=store, tunnel_mgr=tmgr, routes_mgr=rmgr)
+    eng = OptimizerEngine(
+        store=store,
+        tunnel_mgr=tmgr,
+        routes_mgr=rmgr,
+        hub_url=hub_url,
+        node_id=node_id,
+        hub_secret=hub_secret,
+    )
     return store, eng
 
 
@@ -546,6 +563,27 @@ class HubUnitTests(unittest.TestCase):
         self.assertIn("oracle", tbl)
         self.assertIn("104.16.1.1", tbl)
         self.assertIn("node offline", tbl)
+        self.assertIn("隧道中断=0", tbl)
+
+        tbl_td = cli.format_hub_overview_table(
+            {
+                "counts": {"total": 1, "online": 0, "healthy": 0, "degraded": 0, "tunnel_down": 1, "offline": 0},
+                "nodes": [
+                    {
+                        "id": "win",
+                        "name": "Windows PC",
+                        "online": False,
+                        "heartbeat_fresh": True,
+                        "health": "tunnel_down",
+                        "error": "节点不可达",
+                        "summary": {"ha_connections": 0},
+                    }
+                ],
+            }
+        )
+        self.assertIn("隧道中断=1", tbl_td)
+        self.assertIn("tunnel_down", tbl_td)
+        self.assertIn("进程在线 (单向心跳正常", tbl_td)
 
     def test_p3_hub_web_assets_and_hooks(self):
         html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
@@ -586,6 +624,282 @@ class HubUnitTests(unittest.TestCase):
             "@media (max-width:720px)",
         ):
             self.assertIn(marker, css)
+
+    def test_p4_hub_web_assets_and_hooks(self):
+        js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+        for marker in (
+            "tunnel_down",
+            "heartbeat_fresh",
+            "process_online",
+            "隧道中断",
+            "单向心跳正常",
+            "进程在线",
+        ):
+            self.assertIn(marker, js)
+
+    def test_p4_heartbeat_auth_and_tunnel_down_vs_offline(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hub_store, hub_eng = _make_engine(root / "hub", "hub.example.com", "hub-tunnel")
+            hub_auth = config.AuthManager(password="hpw", token="htok", cookie_secret="hcsec", hub_secret="hub-main-sec")
+            hub = HubManager(nodes_path=root / "nodes.json", enabled=True, heartbeat_ttl_sec=60.0)
+            hub_srv = create_server(0, hub_auth, hub_store, hub_eng, web_dir=WEB_DIR, hub=hub)
+            hub_port = hub_srv.server_address[1]
+            threading.Thread(target=hub_srv.serve_forever, daemon=True).start()
+            admin_hdr = {"Authorization": "Bearer htok"}
+            unused_port = _free_port()
+
+            def signed_hb_call(secret: str, body: dict, ts_offset: int = 0, nonce: str = None):
+                hdrs = HubProxyClient.sign_headers(
+                    secret=secret,
+                    method="POST",
+                    path_with_query="/api/hub/heartbeat",
+                    body_bytes=json.dumps(body).encode("utf-8"),
+                    ts=int(time.time()) + ts_offset,
+                    nonce=nonce,
+                )
+                return self._http_call(hub_port, "POST", "/api/hub/heartbeat", body=body, headers=hdrs)
+
+            try:
+                # Register remote Windows node whose public_url is unreachable
+                st, _ = self._http_call(
+                    hub_port,
+                    "POST",
+                    "/api/hub/nodes/upsert",
+                    body={
+                        "id": "win",
+                        "name": "Windows Host",
+                        "mode": "remote",
+                        "platform": "Windows",
+                        "public_url": f"http://127.0.0.1:{unused_port}",
+                        "secret": "win-secret-123",
+                        "enabled": True,
+                    },
+                    headers=admin_hdr,
+                )
+                self.assertEqual(st, 200)
+
+                hb_payload = {
+                    "node_id": "win",
+                    "sent_at": int(time.time()),
+                    "app_version": config.APP_VERSION,
+                    "api_version": config.API_VERSION,
+                    "base_domain": "example.com",
+                    "tunnel_name": "win-tunnel",
+                    "managed_hosts": ["win.example.com", "cf-opt-win.example.com"],
+                    "platform": "Windows",
+                    "runtime": "native",
+                    "desktop_mode": True,
+                    "state": {
+                        "eyeball": {"active_ip": "104.16.2.2", "active_colo": "SJC", "active_speed_mbps": 22.5, "mode": "auto"},
+                        "tunnel": {"mode": "auto", "protocol": "quic", "live_metrics": {"ha_connections": 0, "reachable": False}},
+                    },
+                }
+
+                # 1. Missing node_id -> 400
+                st_miss, _ = signed_hb_call("win-secret-123", {"sent_at": 1})
+                self.assertEqual(st_miss, 400)
+
+                # 2. Unknown node -> 404
+                st_404, _ = signed_hb_call("win-secret-123", {"node_id": "ghost"})
+                self.assertEqual(st_404, 404)
+
+                # 3. Wrong secret -> 401
+                st_bad_sec, bad_sec_body = signed_hb_call("wrong-secret", hb_payload)
+                self.assertEqual(st_bad_sec, 401)
+                self.assertEqual(bad_sec_body["error"], "unauthorized")
+
+                # 4. Clock skew -> 401
+                st_skew, skew_body = signed_hb_call("win-secret-123", hb_payload, ts_offset=-120)
+                self.assertEqual(st_skew, 401)
+                self.assertEqual(skew_body["error"], "clock_skew")
+
+                # 5. Valid HMAC heartbeat -> 200
+                st_ok, ok_body = signed_hb_call("win-secret-123", hb_payload, nonce="hb-nonce-1")
+                self.assertEqual(st_ok, 200)
+                self.assertTrue(ok_body["ok"])
+                self.assertEqual(ok_body["node_id"], "win")
+
+                # 6. Replay with same nonce -> 401
+                st_rep, rep_body = signed_hb_call("win-secret-123", hb_payload, nonce="hb-nonce-1")
+                self.assertEqual(st_rep, 401)
+                self.assertEqual(rep_body["error"], "replay_detected")
+
+                # 7. Public poll fails, but heartbeat is fresh -> tunnel_down (process_online=True)
+                hub.poller.poll_once(force=True)
+                st_ov1, ov1 = self._http_call(hub_port, "GET", "/api/hub/overview", headers=admin_hdr)
+                self.assertEqual(st_ov1, 200)
+                self.assertEqual(ov1["counts"]["tunnel_down"], 1)
+                self.assertEqual(ov1["counts"]["offline"], 0)
+                self.assertEqual(ov1["counts"]["online"], 0)
+                win_node1 = next(n for n in ov1["nodes"] if n["id"] == "win")
+                self.assertFalse(win_node1["online"])
+                self.assertTrue(win_node1["process_online"])
+                self.assertTrue(win_node1["heartbeat_fresh"])
+                self.assertEqual(win_node1["health"], "tunnel_down")
+                self.assertEqual(win_node1["summary"]["eyeball_ip"], "104.16.2.2")
+                self.assertEqual(win_node1["summary"]["tunnel_name"], "win-tunnel")
+                self.assertEqual(win_node1["summary"]["routes_count"], 2)
+
+                # 8. After heartbeat TTL expires -> offline
+                future_mono = time.monotonic() + 120.0
+                with unittest.mock.patch("hub.time.monotonic", return_value=future_mono):
+                    st_ov2, ov2 = self._http_call(hub_port, "GET", "/api/hub/overview", headers=admin_hdr)
+                self.assertEqual(st_ov2, 200)
+                self.assertEqual(ov2["counts"]["offline"], 1)
+                self.assertEqual(ov2["counts"]["tunnel_down"], 0)
+                win_node2 = next(n for n in ov2["nodes"] if n["id"] == "win")
+                self.assertFalse(win_node2["online"])
+                self.assertFalse(win_node2["process_online"])
+                self.assertFalse(win_node2["heartbeat_fresh"])
+                self.assertEqual(win_node2["health"], "offline")
+
+                # 9. Disabled node rejects heartbeat -> 403
+                st_dis_up, _ = self._http_call(
+                    hub_port,
+                    "POST",
+                    "/api/hub/nodes/upsert",
+                    body={
+                        "id": "win",
+                        "name": "Windows Host",
+                        "mode": "remote",
+                        "public_url": f"http://127.0.0.1:{unused_port}",
+                        "enabled": False,
+                    },
+                    headers=admin_hdr,
+                )
+                self.assertEqual(st_dis_up, 200)
+                st_dis, _ = signed_hb_call("win-secret-123", hb_payload)
+                self.assertEqual(st_dis, 403)
+            finally:
+                hub.stop()
+                hub_srv.shutdown()
+                hub_srv.server_close()
+
+    def test_p4_agent_heartbeat_disabled_and_enabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Disabled by default when CF_OPT_HUB_URL / CF_OPT_NODE_ID not configured
+            store_off, eng_off = _make_engine(root / "agent_off", "off.example.com", "off-tunnel")
+            self.assertFalse(eng_off.is_heartbeat_enabled())
+            ok_off, err_off = eng_off.send_heartbeat_once()
+            self.assertFalse(ok_off)
+            self.assertEqual(err_off, "heartbeat_disabled")
+
+            # Verify start_schedulers does NOT spawn hub-heartbeat thread when unconfigured
+            with unittest.mock.patch.object(eng_off, "_tunnel_loop"), unittest.mock.patch.object(eng_off, "_eyeball_loop"):
+                eng_off.start_schedulers()
+                thread_names = [t.name for t in eng_off._threads]
+                eng_off.stop()
+            self.assertEqual(set(thread_names), {"tunnel-sched", "eyeball-sched"})
+            self.assertNotIn("hub-heartbeat", thread_names)
+
+            # 2. Enabled: Agent pushes HMAC-signed heartbeat to real Hub server
+            hub_store, hub_eng = _make_engine(root / "hub", "hub.example.com", "hub-tunnel")
+            hub_auth = config.AuthManager(password="hpw", token="htok", cookie_secret="hcsec", hub_secret="hub-sec")
+            hub = HubManager(nodes_path=root / "nodes.json", enabled=True)
+            hub_srv = create_server(0, hub_auth, hub_store, hub_eng, web_dir=WEB_DIR, hub=hub)
+            hub_port = hub_srv.server_address[1]
+            threading.Thread(target=hub_srv.serve_forever, daemon=True).start()
+            admin_hdr = {"Authorization": "Bearer htok"}
+
+            try:
+                unused_port = _free_port()
+                self._http_call(
+                    hub_port,
+                    "POST",
+                    "/api/hub/nodes/upsert",
+                    body={
+                        "id": "win-agent",
+                        "name": "Win Agent",
+                        "mode": "remote",
+                        "public_url": f"http://127.0.0.1:{unused_port}",
+                        "secret": "win-agent-sec",
+                    },
+                    headers=admin_hdr,
+                )
+
+                _store_on, eng_on = _make_engine(
+                    root / "agent_on",
+                    "example.com",
+                    "win-tunnel",
+                    hub_url=f"http://127.0.0.1:{hub_port}",
+                    node_id="win-agent",
+                    hub_secret="win-agent-sec",
+                )
+                self.assertTrue(eng_on.is_heartbeat_enabled())
+                ok_hb, err_hb = eng_on.send_heartbeat_once()
+                self.assertTrue(ok_hb, err_hb)
+
+                st_ov, ov = self._http_call(hub_port, "GET", "/api/hub/overview", headers=admin_hdr)
+                self.assertEqual(st_ov, 200)
+                node = next(n for n in ov["nodes"] if n["id"] == "win-agent")
+                self.assertTrue(node["heartbeat_fresh"])
+                self.assertTrue(node["process_online"])
+                self.assertEqual(node["health"], "tunnel_down")
+                self.assertEqual(node["summary"]["tunnel_name"], "win-tunnel")
+
+                # Scheduler starts hub-heartbeat thread when enabled
+                with unittest.mock.patch.object(eng_on, "_tunnel_loop"), unittest.mock.patch.object(eng_on, "_eyeball_loop"), unittest.mock.patch.object(eng_on, "_heartbeat_loop"):
+                    eng_on.start_schedulers()
+                    thread_names_on = [t.name for t in eng_on._threads]
+                    eng_on.stop()
+                self.assertEqual(set(thread_names_on), {"tunnel-sched", "eyeball-sched", "hub-heartbeat"})
+            finally:
+                hub.stop()
+                hub_srv.shutdown()
+                hub_srv.server_close()
+
+    def test_p4_installer_windows_onboarding(self):
+        self.assertEqual(installer.resolve_mgmt_host("windows", "fwqaaq.com"), "cf-opt-win.fwqaaq.com")
+        self.assertEqual(installer.resolve_mgmt_host("linux", "fwqaaq.com"), "cf-opt.fwqaaq.com")
+        self.assertEqual(installer.resolve_mgmt_host("darwin", "fwqaaq.com"), "cf-opt.fwqaaq.com")
+        self.assertEqual(installer.resolve_mgmt_host("windows", "fwqaaq.com", "win-home"), "win-home.fwqaaq.com")
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = Path(td)
+            with unittest.mock.patch.object(installer, "ROOT_DIR", fake_root):
+                env_path = installer.write_project_env(
+                    os_name="windows",
+                    runtime_mode="native",
+                    domain="fwqaaq.com",
+                    tunnel_name="win-tunnel",
+                    verify_host="cf-opt-win.fwqaaq.com",
+                    lan_ip="192.168.1.50",
+                    port=18099,
+                    dns_port=18053,
+                    managed_hosts=["cf-opt-win.fwqaaq.com", "rdp.fwqaaq.com"],
+                    mgmt_host="cf-opt-win.fwqaaq.com",
+                    hub_url="https://cf-opt-oracle.fwqaaq.com",
+                    node_id="win",
+                )
+            content = env_path.read_text(encoding="utf-8")
+            self.assertIn("CF_OPT_PROTECTED_HOSTS=cf-opt-win.fwqaaq.com", content)
+            self.assertIn("CF_OPT_HUB_URL=https://cf-opt-oracle.fwqaaq.com", content)
+            self.assertIn("CF_OPT_NODE_ID=win", content)
+            self.assertIn("CF_OPT_DESKTOP_MODE=0", content)
+
+        summary = installer.format_install_summary(
+            os_name="windows",
+            arch="amd64",
+            runtime_mode="native",
+            tunnel_name="win-tunnel",
+            domain="fwqaaq.com",
+            mgmt_host="cf-opt-win.fwqaaq.com",
+            port=18099,
+            pwd="secret-pw",
+            auth_file=Path("/tmp/auth.env"),
+            hub_secret="a" * 64,
+            cli_path=Path("cf-opt.cmd"),
+            service_msg="Windows 计划任务已注册",
+            hub_url="https://cf-opt-oracle.fwqaaq.com",
+            node_id="win",
+        )
+        self.assertIn("Node URL:   https://cf-opt-win.fwqaaq.com", summary)
+        self.assertIn("Secret:     " + "a" * 64, summary)
+        self.assertIn("CF_OPT_HUB_URL=https://cf-opt-oracle.fwqaaq.com", summary)
+        self.assertIn("CF_OPT_NODE_ID=win", summary)
+        self.assertIn("POST /api/hub/heartbeat", summary)
 
 
 if __name__ == "__main__":
