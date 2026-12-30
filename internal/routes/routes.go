@@ -429,13 +429,12 @@ func (m *RoutesManager) UpsertRoute(
 		verifyTimeout,
 		actor,
 	)
-	if !res.OK {
-		return res
-	}
 	res.Hostname = prep.Hostname
 	res.Service = prep.Service
-	res.Warning = prep.Warning
 	res.DNS = dnsMsg
+	if res.OK {
+		res.Warning = prep.Warning
+	}
 	return res
 }
 

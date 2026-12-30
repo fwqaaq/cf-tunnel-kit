@@ -36,6 +36,7 @@ type Config struct {
 	AuthEnvPath          string
 	StatePath            string
 	NodesConfigPath      string
+	HubEnabled           bool
 	HubSecret            string
 	HubReportURL         string
 	NodeID               string
@@ -249,27 +250,21 @@ func Load(opts ...LoadOptions) (*Config, error) {
 		verifyHost = "nas." + baseDomain
 	}
 
-	protectedSet := map[string]struct{}{
-		"cf-opt." + baseDomain: {},
-		"ssh." + baseDomain:    {},
-	}
-	for _, h := range strings.Split(getStr("CF_OPT_PROTECTED_HOSTS", ""), ",") {
+	protectedSet := map[string]struct{}{}
+	protectedDefault := "cf-opt." + baseDomain + ",ssh." + baseDomain
+	for _, h := range strings.Split(getStr("CF_OPT_PROTECTED_HOSTS", protectedDefault), ",") {
 		hl := strings.ToLower(strings.TrimSpace(h))
 		if hl != "" {
 			protectedSet[hl] = struct{}{}
 		}
 	}
-	if strings.HasPrefix(strings.ToLower(verifyHost), "cf-opt.") {
+	if strings.HasPrefix(strings.ToLower(verifyHost), "cf-opt") {
 		protectedSet[strings.ToLower(verifyHost)] = struct{}{}
 	}
 
-	managedSet := map[string]struct{}{
-		"nas." + baseDomain:    {},
-		"ssh." + baseDomain:    {},
-		"cf-opt." + baseDomain: {},
-		strings.ToLower(verifyHost): {},
-	}
-	for _, h := range strings.Split(getStr("CF_OPT_MANAGED_HOSTS", ""), ",") {
+	managedSet := map[string]struct{}{}
+	managedDefault := "nas." + baseDomain + ",cf-opt." + baseDomain + ",ssh." + baseDomain
+	for _, h := range strings.Split(getStr("CF_OPT_MANAGED_HOSTS", managedDefault), ",") {
 		hl := strings.ToLower(strings.TrimSpace(h))
 		if hl != "" {
 			managedSet[hl] = struct{}{}
@@ -304,6 +299,7 @@ func Load(opts ...LoadOptions) (*Config, error) {
 		AuthEnvPath:          authEnvPath,
 		StatePath:            filepath.Join(dataDir, "state.json"),
 		NodesConfigPath:      filepath.Join(dataDir, "nodes.json"),
+		HubEnabled:           getBool("CF_OPT_HUB_ENABLED", false),
 		HubSecret:            strings.TrimSpace(getStr("CF_OPT_HUB_SECRET", "")),
 		HubReportURL:         strings.TrimRight(strings.TrimSpace(getStr("CF_OPT_HUB_URL", "")), "/"),
 		NodeID:               strings.TrimSpace(getStr("CF_OPT_NODE_ID", "")),

@@ -89,8 +89,8 @@ func TestLoadWithOptionsAndPrecedence(t *testing.T) {
 	if cfg.VerifyHost != "nas.override.net" {
 		t.Fatalf("expected VerifyHost=nas.override.net, got %q", cfg.VerifyHost)
 	}
-	if len(cfg.ProtectedHosts) < 4 {
-		t.Fatalf("expected protected hosts populated, got %v", cfg.ProtectedHosts)
+	if len(cfg.ProtectedHosts) != 2 || cfg.ProtectedHosts[0] != "cf-opt.example.com" || cfg.ProtectedHosts[1] != "extra.example.com" {
+		t.Fatalf("expected protected hosts from env2, got %v", cfg.ProtectedHosts)
 	}
 }
 

@@ -1,2 +1,3 @@
-// Package hub will implement multi-node NodeRegistry, HubProxyClient, and HubPoller in G3.
+// Package hub implements multi-node registry, HMAC proxy forwarding,
+// background polling/heartbeat health derivation, and fleet overview/scan_all.
 package hub
