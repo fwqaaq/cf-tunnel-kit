@@ -35,11 +35,7 @@ fi
 
 echo "==> Fetching latest CloudflareSpeedTest (linux_${ARCH})..."
 CFST_RELEASE_JSON="$(curl "${CURL_OPTS[@]}" https://api.github.com/repos/XIU2/CloudflareSpeedTest/releases/latest)"
-if command -v python3 >/dev/null 2>&1; then
-  CFST_URL="$(printf '%s' "$CFST_RELEASE_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print([a['browser_download_url'] for a in d['assets'] if 'linux_${ARCH}' in a['name'] and a['name'].endswith('.tar.gz')][0])")"
-else
-  CFST_URL="$(printf '%s' "$CFST_RELEASE_JSON" | grep -oE "https://[^\"]*cfst_linux_${ARCH}\.tar\.gz" | head -n 1)"
-fi
+CFST_URL="$(printf '%s' "$CFST_RELEASE_JSON" | grep -oE "https://[^\"]*cfst_linux_${ARCH}\.tar\.gz" | head -n 1)"
 test -n "$CFST_URL"
 echo "    URL: $CFST_URL"
 rm -rf "$ROOT_DIR/optimizer/bin/cfst_linux_${ARCH}" "$ROOT_DIR/optimizer/bin/cfst.tar.gz"

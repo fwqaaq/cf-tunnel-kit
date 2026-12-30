@@ -20,8 +20,6 @@ build/
 dist/
 optimizer/bin/
 
-# Python & OS caches
-__pycache__/
-*.py[cod]
+# OS caches
 .DS_Store
 *.swp

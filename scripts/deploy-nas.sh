@@ -18,9 +18,9 @@ set -a && . "$DEPLOY_ENV" && set +a
 : "${DEPLOY_HOST:?DEPLOY_HOST is required in .deploy.env}"
 : "${DEPLOY_DIR:?DEPLOY_DIR is required in .deploy.env}"
 
-echo "==> 1. Running local syntax check & unit tests..."
-python3 -m py_compile "$ROOT_DIR"/optimizer/app/*.py "$ROOT_DIR"/optimizer/tests/*.py "$ROOT_DIR"/scripts/install.py "$ROOT_DIR"/cli/cf-opt
-python3 -m unittest discover -s "$ROOT_DIR/optimizer/tests" -v
+echo "==> 1. Running local Go vet & unit tests..."
+GO_BIN="$(command -v go || echo "$HOME/go-local/bin/go")"
+(cd "$ROOT_DIR" && "$GO_BIN" vet ./... && "$GO_BIN" test ./...)
 
 echo "==> 2. Syncing project files to ${DEPLOY_HOST}:${DEPLOY_DIR} (excluding config/, state/, binaries)..."
 SSH_ARGS=(-o BatchMode=yes -o ConnectTimeout=15)
@@ -43,8 +43,7 @@ COPYFILE_DISABLE=1 tar -C "$ROOT_DIR" \
   --exclude='optimizer/state' \
   --exclude='optimizer/bin' \
   --exclude='build' \
-  --exclude='__pycache__' \
-  --exclude='*.pyc' \
+  --exclude='dist' \
   -cf - \
   docker-compose.yml \
   docker-compose.desktop.yml \
@@ -56,10 +55,11 @@ COPYFILE_DISABLE=1 tar -C "$ROOT_DIR" \
   config/config.yml.example \
   config/edge.env.example \
   optimizer/auth.env.example \
-  optimizer/app \
   optimizer/web \
-  optimizer/tests \
-  cli \
+  go.mod \
+  Makefile \
+  cmd \
+  internal \
   scripts \
   | ssh "${SSH_ARGS[@]}" "$DEPLOY_HOST" "mkdir -p '${DEPLOY_DIR}' && tar -C '${DEPLOY_DIR}' -xf -"
 
@@ -96,10 +96,7 @@ ${REMOTE_ENV_CONTENT}
 ENVEOF
 chmod 600 "\$DEPLOY_DIR/.env"
 
-chmod 755 docker/entrypoint-cloudflared.sh cli/cf-opt scripts/*.sh scripts/install.py
-mkdir -p "\$HOME/.local/bin"
-ln -sf "\$DEPLOY_DIR/cli/cf-opt" "\$HOME/.local/bin/cf-opt"
-ln -sf "\$DEPLOY_DIR/cli/cf-opt" "\$DEPLOY_DIR/cf-opt"
+chmod 755 docker/entrypoint-cloudflared.sh scripts/*.sh
 
 if ! docker image inspect cloudflared:local >/dev/null 2>&1; then
   echo "--- Building cloudflared:local ---"
@@ -109,8 +106,8 @@ fi
 echo "--- Building cf-optimizer:local ---"
 docker build "\$@" -f docker/optimizer.Dockerfile -t cf-optimizer:local .
 
-echo "--- Running container unit tests ---"
-docker run --rm --entrypoint python3 cf-optimizer:local -m unittest discover -s /app/tests -v
+echo "--- Verifying Go binary in image ---"
+docker run --rm --entrypoint /usr/local/bin/cf-opt cf-optimizer:local --version
 
 echo "--- Updating containers via docker compose ---"
 docker compose up -d
@@ -122,11 +119,7 @@ curl --noproxy '*' -fsS "http://127.0.0.1:${CF_OPT_PORT:-18099}/healthz" && echo
 curl --noproxy '*' -fsS -o /dev/null -w "GET / -> %{http_code} (%{content_type})\n" "http://127.0.0.1:${CF_OPT_PORT:-18099}/"
 curl --noproxy '*' -fsS -o /dev/null -w "GET /styles.css -> %{http_code} (%{content_type})\n" "http://127.0.0.1:${CF_OPT_PORT:-18099}/styles.css"
 curl --noproxy '*' -fsS -o /dev/null -w "GET /app.js -> %{http_code} (%{content_type})\n" "http://127.0.0.1:${CF_OPT_PORT:-18099}/app.js"
-if command -v python3 >/dev/null 2>&1; then
-  "\$DEPLOY_DIR/cli/cf-opt" routes list
-else
-  docker exec cf-optimizer cf-opt routes list
-fi
+docker exec cf-optimizer cf-opt routes list
 REMOTE
 
 echo "==> Deployment complete and verified."

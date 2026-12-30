@@ -35,7 +35,7 @@
 
 ## `cf-opt` CLI 命令参考
 
-`cli/cf-opt` 支持通过环境变量覆盖连接地址与凭据文件，且已内置打包到 `cf-optimizer` 容器 `/usr/local/bin/cf-opt`（无宿主机 Python 3 时可直接执行 `docker exec cf-optimizer cf-opt ...`）：
+`cf-opt` 支持通过环境变量覆盖连接地址与凭据文件，且已内置打包到 `cf-optimizer` 容器 `/usr/local/bin/cf-opt`（宿主机无二进制时可直接执行 `docker exec cf-optimizer cf-opt ...`）：
 
 - `CF_OPT_URL`：默认 `http://127.0.0.1:18099`。
 - `CF_OPT_AUTH_FILE`：宿主机默认自动定位同级目录 `optimizer/state/auth.env`，容器内默认 `/data/auth.env`。
@@ -59,7 +59,7 @@ cf-opt routes delete <hostname> [--yes]
 
 ### `config/config.yml`
 
-由 `routes_mgr.py` 维护，写入前强制经 `cloudflared tunnel --config <tmp> ingress validate` 校验，末尾固定保留 `http_status:404` 兜底规则：
+由 Go 版 `internal/routes` 维护，写入前强制经 `cloudflared tunnel --config <tmp> ingress validate` 校验，末尾固定保留 `http_status:404` 兜底规则：
 
 ```yaml
 tunnel: 00000000-0000-0000-0000-000000000000
@@ -80,7 +80,7 @@ ingress:
 
 ### `config/edge.env`
 
-由 `tunnel_mgr.py` 原子更新并由 `docker/entrypoint-cloudflared.sh` 读取：
+由 Go 版 `internal/tunnel` 原子更新并由 `docker/entrypoint-cloudflared.sh` 读取：
 
 ```sh
 CF_PROTOCOL=http2

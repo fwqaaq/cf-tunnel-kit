@@ -263,7 +263,7 @@ func (e *OptimizerEngine) platformName() string {
 	return e.PlatformName()
 }
 
-// PlatformName returns the Python-compatible platform system name (Linux/Darwin/Windows).
+// PlatformName returns the platform system name (Linux/Darwin/Windows).
 func (e *OptimizerEngine) PlatformName() string {
 	switch runtime.GOOS {
 	case "linux":

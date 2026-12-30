@@ -54,7 +54,7 @@ func NewHubProxyClient() *HubProxyClient {
 	}
 }
 
-// ResolveTimeout selects the per-endpoint HTTP timeout matching Python hub.py.
+// ResolveTimeout selects the per-endpoint HTTP timeout.
 func ResolveTimeout(subpath string) time.Duration {
 	p := "/" + strings.TrimLeft(subpath, "/")
 	if p == "/api/status" || strings.HasPrefix(p, "/api/ops/") || p == "/healthz" || p == "/api/auth/check" {

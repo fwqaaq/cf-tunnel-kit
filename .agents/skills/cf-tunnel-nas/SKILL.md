@@ -25,7 +25,7 @@ description: >-
 | --- | --- | --- | --- | --- |
 | **Linux / NAS（fnOS、Debian 等）** | Docker（`CF_OPT_RUNTIME=docker`） | `docker-compose.yml`（`network_mode: host`） | `http://127.0.0.1:<端口>` | 以宿主机 `UID:DOCKER_GID` 运行，零 `sudo` |
 | **macOS（Apple Silicon / Intel）** | 原生守护（`CF_OPT_RUNTIME=native`） | `launchd` 用户代理（免 `sudo`） | `http://127.0.0.1:<端口>` | `cf-optimizer` 托管 `cloudflared` 子进程与崩溃自愈；服务发现调用 `lsof` |
-| **Windows（x64 / ARM64）** | 原生守护（`CF_OPT_RUNTIME=native`） | `schtasks` 登录静默任务 | `http://127.0.0.1:<端口>` | 使用 `System32\curl.exe` 与 `netstat -ano`；命令行包装器为 `cli/cf-opt.cmd` |
+| **Windows（x64 / ARM64）** | 原生守护（`CF_OPT_RUNTIME=native`） | `schtasks` 登录静默任务 | `http://127.0.0.1:<端口>` | 使用 `System32\curl.exe` 与 `netstat -ano`；直接运行 `cf-opt.exe` |
 | **macOS / Windows（已装 Docker）** | Docker Desktop（`CF_OPT_DESKTOP_MODE=1`） | `docker-compose.desktop.yml` | `http://host.docker.internal:<端口>` | 映射 `18099` / `18053` 端口，容器通过 `cloudflared:20241` 拉指标 |
 | **轻量 Linux VPS（无 Docker）** | 原生守护（`CF_OPT_RUNTIME=native`） | `systemd --user` 服务 | `http://127.0.0.1:<端口>` | 无需安装 Docker Engine |
 
@@ -38,8 +38,8 @@ description: >-
 先判断安装目标在本机还是 SSH 远端（若通过 SSH 安装，遇到本地 DNS 返回 Fake-IP 超时时确认是否需走 IPv6 直连）：
 
 1. **探测操作系统、CPU 架构与运行时**：
-   - macOS / Linux：`uname -sm`、`python3 --version`、`which docker`、`id`、`ip` / 局域网 IP；
-   - Windows PowerShell：`$PSVersionTable.PSVersion`、`[System.Environment]::Is64BitOperatingSystem`、`py -3 --version`、`Get-Command docker`。
+   - macOS / Linux：`uname -sm`、`which docker`、`id`、`ip` / 局域网 IP；
+   - Windows PowerShell：`$PSVersionTable.PSVersion`、`[System.Environment]::Is64BitOperatingSystem`、`Get-Command docker`。
 2. **探测当前已监听服务与域名状态**：
    - 扫描本地已开放端口（Linux `ss -tln`、macOS `lsof -nP -iTCP -sTCP:LISTEN`、Windows `netstat -ano -p tcp`）及 `docker ps`，向用户提供直观的候选暴露服务清单；
    - 校验用户打算使用的域名是否已托管在 Cloudflare DNS（例如 `dig @223.5.5.5 +short <domain> NS` 是否返回 `*.ns.cloudflare.com`）；若不在 Cloudflare，主动提示并建议使用已在 Cloudflare 托管的域名。
@@ -54,24 +54,16 @@ description: >-
 
 ### 3. 非阻塞授权与全自动落地
 
-优先使用仓库根目录统一的跨平台安装器 `scripts/install.py`（若用户本地尚未克隆仓库，先克隆至 `~/.cf-tunnel-kit` 或指定目录）：
+优先使用 Go 单二进制安装器 `cf-opt install`（从 GitHub Release 下载对应平台 `cf-opt`，或克隆仓库后 `make build` 编译）：
 
-1. **拉取对应平台二进制**：
+1. **运行安装器（自动下载 cloudflared / CloudflareSpeedTest、引导授权、建隧道、绑 DNS、注册自启）**：
    ```bash
-   python3 scripts/install.py --step fetch [--mode native|docker] [--proxy http://127.0.0.1:7890]
-   ```
-   （Windows 使用 `py -3 scripts/install.py ...`；若目标为 Linux/NAS，会自动清理旧容器镜像拉取阻塞问题并清除 macOS Gatekeeper 隔离属性。）
-2. **引导一次浏览器授权（唯一人工交互）**：
-   在后台启动 `python3 scripts/install.py --step login`，第一时间从输出提取 `https://dash.cloudflare.com/argotunnel?...` 授权链接发给用户；提醒用户选择目标域名点击 **Authorize**，等待命令自动结束并落盘 `config/cert.pem`。
-3. **建隧道、绑 DNS、注册自启并启动**：
-   ```bash
-   python3 scripts/install.py --step setup --non-interactive \
+   ./cf-opt install --install-service --non-interactive \
      --domain <BASE_DOMAIN> \
-     --mode <native|docker> \
-     --routes "<sub1>=http://127.0.0.1:<port1>,cf-opt=http://127.0.0.1:18099" \
-     --install-service
+     --mode <native|docker>
    ```
-   记住打印出的 `CF_OPT_PASSWORD`（位于 `optimizer/state/auth.env`），但不要把明文敏感凭据写入任何 Git 跟踪文件。
+   安装过程中会输出 Cloudflare 浏览器授权链接，第一时间发给用户选择目标域名点击 **Authorize**（唯一人工交互），等待命令自动结束并落盘 `config/cert.pem`。
+2. 记住打印出的 `CF_OPT_PASSWORD`（位于 `optimizer/state/auth.env`），但不要把明文敏感凭据写入任何 Git 跟踪文件。
 
 ### 4. 四项闭环验收与交付
 
@@ -97,8 +89,8 @@ cf-opt routes set <子域名> http://127.0.0.1:<端口>
 - 不要默认传递 `--overwrite-dns`，防止误覆盖已存在的线上业务或 Cloudflare Worker 自定义域名；
 - 仅使用一级子域名（`*.example.com`），避免多级子域名超出免费 Universal SSL 证书覆盖范围；
 - 修改或删除核心保护路由（`cf-opt`、`ssh`）时须显式二次确认（`--yes` 或 `confirm_protected: true`）；
-- 若目标隧道是在 Cloudflare Zero Trust Dashboard 创建的远端受管隧道（`config_src=cloudflare`），且存在 `config/cert.pem`，`routes_mgr.py` 会在修改本地 `config.yml` 时自动通过 Cloudflare API 同步云端 Ingress；
-- 若宿主机未安装 Python 3（如精简 Docker 宿主机），改用 `docker exec cf-optimizer cf-opt ...` 调用已内置的命令行工具；
+- 若目标隧道是在 Cloudflare Zero Trust Dashboard 创建的远端受管隧道（`config_src=cloudflare`），且存在 `config/cert.pem`，Go 版 `internal/routes` 会在修改本地 `config.yml` 时自动通过 Cloudflare API 同步云端 Ingress；
+- 宿主机无 `cf-opt` 二进制时，改用 `docker exec cf-optimizer cf-opt ...` 调用容器内置的命令行工具；
 - 自签名 HTTPS 源站（如端口 `5667`、`9443`）须加 `--no-tls-verify`；
 - 若运行在 macOS / Windows 的 **Docker Desktop** 模式下反代宿主机服务，目标主机必须填 `host.docker.internal`（原生模式下直接填 `127.0.0.1`）。
 
@@ -112,7 +104,7 @@ cf-opt routes set <子域名> http://127.0.0.1:<端口>
 修改仓库源码或前端静态资源后，运行本地测试并在需要远端部署时执行增量发布（多主机可用 `DEPLOY_ENV_FILE` 隔离环境文件；受限网桥宿主机可配合 `DOCKER_BUILD_NETWORK=host`）：
 
 ```bash
-python3 -m unittest discover -s optimizer/tests -v
+go vet ./... && go test ./...
 ./scripts/deploy-nas.sh
 # 或针对独立目标环境文件：
 DEPLOY_ENV_FILE=.deploy.node2.env ./scripts/deploy-nas.sh
@@ -124,7 +116,7 @@ DEPLOY_ENV_FILE=.deploy.node2.env ./scripts/deploy-nas.sh
 
 1. **单元测试与敏感信息零泄露检查**：
    ```bash
-   python3 -m unittest discover -s optimizer/tests -v
+   go vet ./... && go test ./...
    ```
    确认 `.deploy.env`、`.env`、`config/*.pem`、`config/*.json`、`optimizer/state/` 均未被 Git 跟踪。
 2. **服务健康与静态资源探活**：

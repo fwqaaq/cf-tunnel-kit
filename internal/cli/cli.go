@@ -251,7 +251,7 @@ func extractGlobalNodeFlag(args []string) (string, []string, error) {
 	return node, out, nil
 }
 
-// parseFlagsAndPositional parses flags anywhere among positional arguments (like Python argparse).
+// parseFlagsAndPositional parses flags anywhere among positional arguments.
 func parseFlagsAndPositional(fs *flag.FlagSet, args []string) ([]string, error) {
 	var flagArgs []string
 	var posArgs []string

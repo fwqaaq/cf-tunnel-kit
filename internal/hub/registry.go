@@ -14,7 +14,7 @@ import (
 	"cf-tunnel-kit/internal/netutil"
 )
 
-// NodeIDRE validates managed node identifiers (matches Python NODE_ID_RE).
+// NodeIDRE validates managed node identifiers.
 var NodeIDRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
 
 // NormalizeHostname strips scheme, port, query, path, and trailing dots, returning lowercase.

@@ -68,7 +68,7 @@ func NewDirectHTTPClient(timeout time.Duration, opts ...DirectClientOptions) *ht
 }
 
 // CleanDirectEnv returns a copy of environ with HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY
-// removed (case-insensitively), equivalent to Python clean_direct_env().
+// removed (case-insensitively).
 func CleanDirectEnv(environ []string) []string {
 	cleaned := make([]string, 0, len(environ))
 	for _, entry := range environ {

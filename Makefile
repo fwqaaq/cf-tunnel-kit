@@ -12,7 +12,7 @@ BINARIES := \
 	$(DIST_DIR)/cf-opt-windows-amd64.exe \
 	$(DIST_DIR)/cf-opt-windows-arm64.exe
 
-.PHONY: all build build-all vet test-go test-py test clean
+.PHONY: all build build-all vet test-go test clean
 
 all: build
 
@@ -48,10 +48,7 @@ vet:
 test-go: vet
 	$(GO) test -race -count=1 ./...
 
-test-py:
-	python3 -m unittest discover -s optimizer/tests -v
-
-test: test-go test-py
+test: test-go
 
 clean:
 	rm -rf $(DIST_DIR) build/cf-opt build/cf-opt.exe

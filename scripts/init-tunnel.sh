@@ -35,30 +35,24 @@ docker build "${BUILD_NET_ARGS[@]}" -f docker/cloudflared.Dockerfile -t cloudfla
 docker build "${BUILD_NET_ARGS[@]}" -f docker/optimizer.Dockerfile -t cf-optimizer:local .
 
 AUTH_FILE="$ROOT_DIR/optimizer/state/auth.env"
-if command -v python3 >/dev/null 2>&1; then
-  PY_RUN=(python3 -)
-else
-  PY_RUN=(docker run --rm -i --entrypoint python3 cf-optimizer:local -)
-fi
+gen_secret() {
+  # 32 chars from an unambiguous alphabet, sourced from /dev/urandom.
+  LC_ALL=C tr -dc 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789' < /dev/urandom | head -c 32
+}
 if [ ! -f "$AUTH_FILE" ]; then
   echo "==> Generating Web UI password & API token ($AUTH_FILE)..."
-  "${PY_RUN[@]}" << 'PY' > "$AUTH_FILE"
-import secrets
-alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
-print("CF_OPT_PASSWORD=" + "".join(secrets.choice(alphabet) for _ in range(16)))
-print("CF_OPT_TOKEN=" + secrets.token_hex(24))
-print("CF_OPT_COOKIE_SECRET=" + secrets.token_hex(32))
-print("CF_OPT_HUB_SECRET=" + secrets.token_hex(32))
-PY
+  {
+    printf 'CF_OPT_PASSWORD=%s\n' "$(gen_secret)"
+    printf 'CF_OPT_TOKEN=%s\n' "$(gen_secret)"
+    printf 'CF_OPT_COOKIE_SECRET=%s\n' "$(gen_secret)"
+    printf 'CF_OPT_HUB_SECRET=%s\n' "$(gen_secret)"
+  } > "$AUTH_FILE"
   chmod 600 "$AUTH_FILE"
   echo "    Generated login password:"
   grep '^CF_OPT_PASSWORD=' "$AUTH_FILE"
-elif ! grep -q '^CF_OPT_HUB_SECRET=.\+' "$AUTH_FILE"; then
+elif ! grep -q '^CF_OPT_HUB_SECRET=' "$AUTH_FILE"; then
   echo "==> Backfilling CF_OPT_HUB_SECRET into $AUTH_FILE..."
-  "${PY_RUN[@]}" << 'PY' >> "$AUTH_FILE"
-import secrets
-print("CF_OPT_HUB_SECRET=" + secrets.token_hex(32))
-PY
+  printf 'CF_OPT_HUB_SECRET=%s\n' "$(gen_secret)" >> "$AUTH_FILE"
   chmod 600 "$AUTH_FILE"
 fi
 
@@ -118,8 +112,6 @@ docker run --rm --user "${CF_UID}:${CF_GID}" \
   cloudflared:local tunnel --config /etc/cloudflared/config.yml ingress validate
 
 docker compose up -d
-mkdir -p "$HOME/.local/bin"
-ln -sf "$ROOT_DIR/cli/cf-opt" "$HOME/.local/bin/cf-opt"
 echo "==> Bootstrap complete. Open https://cf-opt.${BASE_DOMAIN} or http://127.0.0.1:${CF_OPT_PORT:-18099}."
 echo "==> Hub Node URL: https://cf-opt.${BASE_DOMAIN}"
 grep '^CF_OPT_HUB_SECRET=' "$AUTH_FILE" || true

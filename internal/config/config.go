@@ -326,7 +326,7 @@ func Load(opts ...LoadOptions) (*Config, error) {
 
 // EnsureHubSecret ensures CF_OPT_HUB_SECRET exists and is persisted in authEnvPath
 // with 0600 permissions while preserving all existing lines in authEnvPath.
-// Priority matches Python config.ensure_hub_secret():
+// Priority for hub secret resolution:
 // 1. envSecret (non-empty override or os.Getenv("CF_OPT_HUB_SECRET"))
 // 2. existing CF_OPT_HUB_SECRET in authEnvPath
 // 3. newly generated 64-hex random secret (32 bytes)

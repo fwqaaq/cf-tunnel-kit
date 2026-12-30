@@ -43,7 +43,6 @@ services:
       - CF_OPT_DNS_PORT=${CF_OPT_DNS_PORT:-18053}
       - CF_OPT_DATA_DIR=/data
       - CF_OPT_CONFIG_DIR=/etc/cloudflared
-      - CF_OPT_WEB_DIR=/app/web
       - CF_OPT_BASE_DOMAIN=${CF_OPT_BASE_DOMAIN:-example.com}
       - CF_OPT_TUNNEL_NAME=${CF_OPT_TUNNEL_NAME:-nas-tunnel}
       - CF_OPT_VERIFY_HOST=${CF_OPT_VERIFY_HOST:-nas.example.com}

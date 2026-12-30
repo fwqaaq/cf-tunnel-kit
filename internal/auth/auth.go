@@ -53,7 +53,7 @@ type AuthManager struct {
 }
 
 // New constructs an AuthManager. When CookieSecret is empty, it derives
-// sha256("{password}:{token}:cf-opt") identically to the Python implementation.
+// sha256("{password}:{token}:cf-opt").
 // LocalTokenOnly defaults to true when nil.
 func New(opts Options) *AuthManager {
 	cookieSecret := opts.CookieSecret
