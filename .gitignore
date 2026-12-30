@@ -17,6 +17,7 @@ optimizer/state/
 
 # Downloaded binaries & build artifacts
 build/
+dist/
 optimizer/bin/
 
 # Python & OS caches

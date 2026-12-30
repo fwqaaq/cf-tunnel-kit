@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"cf-tunnel-kit/internal/auth"
+	"cf-tunnel-kit/internal/cli"
 	"cf-tunnel-kit/internal/config"
 	"cf-tunnel-kit/internal/dns"
 	"cf-tunnel-kit/internal/engine"
@@ -40,7 +41,7 @@ func main() {
 			}
 			return
 		case "-h", "--help", "help":
-			printUsage()
+			cli.PrintUsage(os.Stdout)
 			return
 		case "serve":
 			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -51,9 +52,7 @@ func main() {
 			}
 			return
 		default:
-			fmt.Fprintf(os.Stderr, "unknown command %q\n", os.Args[1])
-			printUsage()
-			os.Exit(2)
+			os.Exit(cli.Run(os.Args[1:]))
 		}
 	}
 
@@ -67,14 +66,7 @@ func main() {
 		return
 	}
 
-	printUsage()
-}
-
-func printUsage() {
-	fmt.Printf("cf-opt %s (api v%d)\n", config.AppVersion, config.APIVersion)
-	fmt.Println("Usage:")
-	fmt.Println("  cf-opt serve     Start DNS, optimizer engine, hub, and web UI server")
-	fmt.Println("  cf-opt version   Print version information")
+	cli.PrintUsage(os.Stdout)
 }
 
 func serveRuntime(ctx context.Context, readyCh chan<- string) error {

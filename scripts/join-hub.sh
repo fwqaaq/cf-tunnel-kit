@@ -15,6 +15,7 @@ PORT="18099"
 DNS_PORT="18053"
 LAN_IP=""
 PROXY_URL=""
+BIN_PATH=""
 INSTALL_SERVICE=1
 DRY_RUN=0
 
@@ -37,6 +38,7 @@ cf-tunnel-kit 多节点一键接入脚本 (Linux / macOS)
   --dns-port <端口>     内置优选 DNS UDP 端口 (默认: 18053)
   --lan-ip <IP>         本机局域网 IP (默认自动探测)
   --proxy <URL>         下载二进制时使用的 HTTP 代理 (如 http://127.0.0.1:7890)
+  --bin <路径>          显式指定 cf-opt 二进制路径 (默认自动查找或下载)
   --no-service          仅安装配置，不注册/启动系统自启服务
   --dry-run             仅校验参数并输出接入 JSON / curl 示例，不修改本机文件
   -h, --help            显示此帮助信息
@@ -118,6 +120,70 @@ sanitize_node_id() {
     | tr -cs 'a-z0-9_.-' '-' \
     | sed -e 's/^[^a-z0-9]*//' -e 's/[-.]*$//' \
     | cut -c1-64
+}
+
+resolve_cf_opt_bin() {
+  if [ -n "$BIN_PATH" ]; then
+    [ -x "$BIN_PATH" ] || die "指定的 --bin 不存在或不可执行: $BIN_PATH"
+    printf '%s' "$BIN_PATH"
+    return 0
+  fi
+  if [ -x "$ROOT_DIR/build/cf-opt" ]; then
+    printf '%s' "$ROOT_DIR/build/cf-opt"
+    return 0
+  fi
+  if [ -x "$ROOT_DIR/dist/cf-opt-${OS_NAME}-${ARCH_NAME}" ]; then
+    printf '%s' "$ROOT_DIR/dist/cf-opt-${OS_NAME}-${ARCH_NAME}"
+    return 0
+  fi
+  if command -v cf-opt >/dev/null 2>&1; then
+    command -v cf-opt
+    return 0
+  fi
+
+  release_base="${CF_OPT_RELEASE_BASE:-https://github.com/fwqaaq/cf-tunnel-kit/releases/latest/download}"
+  release_base=$(trim_slashes "$release_base")
+  asset_name="cf-opt-${OS_NAME}-${ARCH_NAME}"
+  download_url="${release_base}/${asset_name}"
+  target_bin="$ROOT_DIR/build/cf-opt"
+  tmp_bin="${target_bin}.tmp.$$"
+
+  mkdir -p "$ROOT_DIR/build"
+  log_step "本地未找到 cf-opt，正在从 ${download_url} 下载..."
+  if command -v curl >/dev/null 2>&1; then
+    if [ -n "$PROXY_URL" ]; then
+      if ! curl -fsSL --connect-timeout 15 --max-time 180 -x "$PROXY_URL" "$download_url" -o "$tmp_bin"; then
+        rm -f "$tmp_bin"
+        die "下载 cf-opt 失败: $download_url" "可手动构建或放入 ./build/cf-opt 后重试，或通过 --bin 指定路径"
+      fi
+    else
+      if ! curl -fsSL --connect-timeout 15 --max-time 180 "$download_url" -o "$tmp_bin"; then
+        rm -f "$tmp_bin"
+        die "下载 cf-opt 失败: $download_url" "若网络受限可追加 --proxy http://127.0.0.1:7890，或手动放入 ./build/cf-opt"
+      fi
+    fi
+  elif command -v wget >/dev/null 2>&1; then
+    if [ -n "$PROXY_URL" ]; then
+      if ! https_proxy="$PROXY_URL" http_proxy="$PROXY_URL" wget -qO "$tmp_bin" "$download_url"; then
+        rm -f "$tmp_bin"
+        die "下载 cf-opt 失败: $download_url" "可手动放入 ./build/cf-opt 或通过 --bin 指定路径"
+      fi
+    else
+      if ! wget -qO "$tmp_bin" "$download_url"; then
+        rm -f "$tmp_bin"
+        die "下载 cf-opt 失败: $download_url" "可手动放入 ./build/cf-opt 或通过 --bin 指定路径"
+      fi
+    fi
+  else
+    die "未找到 curl 或 wget，无法自动下载 cf-opt" "请先安装 curl 或手动将 cf-opt 放入 ./build/cf-opt"
+  fi
+
+  chmod 755 "$tmp_bin"
+  mv "$tmp_bin" "$target_bin"
+  if [ "$OS_NAME" = "darwin" ] && command -v xattr >/dev/null 2>&1; then
+    xattr -cr "$target_bin" 2>/dev/null || true
+  fi
+  printf '%s' "$target_bin"
 }
 
 while [ $# -gt 0 ]; do
@@ -221,6 +287,15 @@ while [ $# -gt 0 ]; do
       PROXY_URL="${1#*=}"
       shift
       ;;
+    --bin)
+      [ $# -ge 2 ] || die "--bin 缺少参数值"
+      BIN_PATH="$2"
+      shift 2
+      ;;
+    --bin=*)
+      BIN_PATH="${1#*=}"
+      shift
+      ;;
     --no-service)
       INSTALL_SERVICE=0
       shift
@@ -310,6 +385,11 @@ case "$OS_RAW" in
   Darwin) OS_NAME="darwin" ;;
   *) die "不支持的操作系统: $OS_RAW" "Windows 请改用 scripts/join-hub.ps1" ;;
 esac
+case "$ARCH_RAW" in
+  x86_64|amd64) ARCH_NAME="amd64" ;;
+  aarch64|arm64) ARCH_NAME="arm64" ;;
+  *) ARCH_NAME="$ARCH_RAW" ;;
+esac
 
 log_step "[1/5] 检测平台与参数: ${OS_NAME}/${ARCH_RAW} | node_id=${NODE_ID} | mgmt=${MGMT_HOST} | hub=${HUB_URL}"
 
@@ -344,23 +424,18 @@ if [ "$DRY_RUN" -eq 1 ]; then
     fi
   fi
 else
-  log_step "[2/5] 检查 Python 3 环境..."
-  PYTHON_BIN=""
-  if command -v python3 >/dev/null 2>&1; then
-    PYTHON_BIN="python3"
-  elif command -v python >/dev/null 2>&1; then
-    PYTHON_BIN="python"
-  fi
-  [ -n "$PYTHON_BIN" ] || die "未检测到 python3" "请先安装 Python 3.10+ (macOS: brew install python3 / Ubuntu: sudo apt install -y python3) 后重试"
+  log_step "[2/5] 查找或获取 cf-opt 静态二进制..."
+  CF_OPT_BIN=$(resolve_cf_opt_bin)
 
   if [ -f "$ENV_FILE" ] || [ -f "$AUTH_FILE" ]; then
     log_step "[3/5] 检测到已有节点配置，将以幂等模式保留路由与密钥并补齐 Hub 心跳..."
   else
-    log_step "[3/5] 首次接入，将通过 scripts/install.py 完成二进制下载、隧道授权与服务初始化..."
+    log_step "[3/5] 首次接入，将通过 cf-opt install 完成二进制下载、隧道授权与服务初始化..."
   fi
 
-  log_step "[4/5] 执行 scripts/install.py..."
-  set -- "$PYTHON_BIN" "$ROOT_DIR/scripts/install.py" \
+  log_step "[4/5] 执行 ${CF_OPT_BIN} install..."
+  set -- "$CF_OPT_BIN" install \
+    --root "$ROOT_DIR" \
     --step all \
     --mode "$MODE" \
     --domain "$BASE_DOMAIN" \
@@ -386,7 +461,7 @@ else
   fi
 
   if ! "$@"; then
-    die "install.py 执行失败" "若因网络或 Cloudflare 授权中断，可追加 --proxy 或先手动运行 $PYTHON_BIN scripts/install.py --step login 后重跑本脚本（幂等安全）"
+    die "cf-opt install 执行失败" "若因网络或 Cloudflare 授权中断，可追加 --proxy 或先手动运行 $CF_OPT_BIN install --step login 后重跑本脚本（幂等安全）"
   fi
 
   if [ -f "$ENV_FILE" ]; then
@@ -397,7 +472,7 @@ else
   fi
 
   HUB_SECRET=$(read_kv_file "$AUTH_FILE" "CF_OPT_HUB_SECRET")
-  [ -n "$HUB_SECRET" ] || die "未能从 $AUTH_FILE 读取 CF_OPT_HUB_SECRET" "请检查 optimizer/state/auth.env 权限或重跑 scripts/install.py"
+  [ -n "$HUB_SECRET" ] || die "未能从 $AUTH_FILE 读取 CF_OPT_HUB_SECRET" "请检查 optimizer/state/auth.env 权限或重跑 $CF_OPT_BIN install"
 fi
 
 log_step "[5/5] 生成总控面板导入 JSON 与 curl 注册示例..."

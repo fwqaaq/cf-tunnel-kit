@@ -14,6 +14,7 @@ $Port = 18099
 $DnsPort = 18053
 $LanIp = ""
 $ProxyUrl = ""
+$BinPath = ""
 $InstallService = $true
 $DryRun = $false
 
@@ -36,6 +37,7 @@ cf-tunnel-kit 多节点一键接入脚本 (Windows PowerShell)
   --dns-port <端口>     内置优选 DNS UDP 端口 (默认: 18053)
   --lan-ip <IP>         本机局域网 IP (默认自动探测)
   --proxy <URL>         下载二进制时使用的 HTTP 代理 (如 http://127.0.0.1:7890)
+  --bin <路径>          显式指定 cf-opt.exe 二进制路径 (默认自动查找或下载)
   --no-service          仅安装配置，不注册/启动 Windows 计划任务
   --dry-run             仅校验参数并输出接入 JSON / curl 示例，不修改本机文件
   -h, --help            显示此帮助信息
@@ -110,21 +112,81 @@ function Sanitize-NodeId {
     return $s
 }
 
-function Resolve-PythonCommand {
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        try {
-            & py -3 --version *> $null
-            if ($LASTEXITCODE -eq 0) {
-                return @("py", "-3")
-            }
-        } catch {}
+function Resolve-WinArch {
+    $raw = [string]$env:PROCESSOR_ARCHITECTURE
+    if ($env:PROCESSOR_ARCHITEW6432) {
+        $raw = [string]$env:PROCESSOR_ARCHITEW6432
     }
-    foreach ($cmd in @("python3", "python")) {
-        if (Get-Command $cmd -ErrorAction SilentlyContinue) {
-            return @($cmd)
+    switch ($raw.Trim().ToUpperInvariant()) {
+        "ARM64" { return "arm64" }
+        "AMD64" { return "amd64" }
+        "X86_64" { return "amd64" }
+        default { return "amd64" }
+    }
+}
+
+function Resolve-CfOptBinary {
+    param(
+        [string]$ExplicitBin,
+        [string]$RepoRoot,
+        [string]$ArchName,
+        [string]$Proxy
+    )
+    if ($ExplicitBin) {
+        if (-not (Test-Path -LiteralPath $ExplicitBin)) {
+            Fail-WithHint "指定的 --bin 不存在: $ExplicitBin"
+        }
+        return (Resolve-Path -LiteralPath $ExplicitBin).Path
+    }
+
+    $candidates = @(
+        (Join-Path $RepoRoot "build\cf-opt.exe"),
+        (Join-Path $RepoRoot "dist\cf-opt-windows-$ArchName.exe")
+    )
+    foreach ($cand in $candidates) {
+        if (Test-Path -LiteralPath $cand) {
+            return $cand
         }
     }
-    return @()
+
+    $cmd = Get-Command cf-opt -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) {
+        return $cmd.Source
+    }
+
+    $releaseBase = $env:CF_OPT_RELEASE_BASE
+    if (-not $releaseBase) {
+        $releaseBase = "https://github.com/fwqaaq/cf-tunnel-kit/releases/latest/download"
+    }
+    $releaseBase = $releaseBase.TrimEnd("/")
+    $assetName = "cf-opt-windows-$ArchName.exe"
+    $downloadUrl = "$releaseBase/$assetName"
+    $buildDir = Join-Path $RepoRoot "build"
+    if (-not (Test-Path -LiteralPath $buildDir)) {
+        New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
+    }
+    $targetBin = Join-Path $buildDir "cf-opt.exe"
+    $tmpBin = "$targetBin.tmp.$PID"
+
+    Write-Output "==> 本地未找到 cf-opt.exe，正在从 $downloadUrl 下载..."
+    try {
+        $reqArgs = @{
+            Uri = $downloadUrl
+            OutFile = $tmpBin
+            UseBasicParsing = $true
+        }
+        if ($Proxy) {
+            $reqArgs["Proxy"] = $Proxy
+        }
+        Invoke-WebRequest @reqArgs
+        Move-Item -LiteralPath $tmpBin -Destination $targetBin -Force
+        return $targetBin
+    } catch {
+        if (Test-Path -LiteralPath $tmpBin) {
+            Remove-Item -LiteralPath $tmpBin -Force -ErrorAction SilentlyContinue
+        }
+        Fail-WithHint "下载 cf-opt.exe 失败: $downloadUrl ($($_.Exception.Message))" "若网络受限可追加 --proxy http://127.0.0.1:7890，或手动放入 build\cf-opt.exe"
+    }
 }
 
 $i = 0
@@ -165,6 +227,7 @@ while ($i -lt $args.Count) {
         { $_ -in @("--dns-port", "-dnsport", "-dns-port") } { $DnsPort = [int](Get-NextVal $key) }
         { $_ -in @("--lan-ip", "-lanip", "-lan-ip") } { $LanIp = Get-NextVal $key }
         { $_ -in @("--proxy", "-proxy") } { $ProxyUrl = Get-NextVal $key }
+        { $_ -in @("--bin", "-bin") } { $BinPath = Get-NextVal $key }
         { $_ -in @("--no-service", "-noservice", "-no-service") } { $InstallService = $false }
         { $_ -in @("--dry-run", "-dryrun", "-dry-run") } { $DryRun = $true }
         { $_ -in @("-h", "--help", "-help", "-?") } { Show-Usage; exit 0 }
@@ -247,6 +310,7 @@ $EffectiveRuntime = if ($Mode -eq "auto") {
     $Mode
 }
 
+$ArchName = Resolve-WinArch
 $PublicUrl = "https://$MgmtHost"
 Write-Output "==> [1/5] 检测平台与参数: windows/$env:PROCESSOR_ARCHITECTURE | node_id=$NodeId | mgmt=$MgmtHost | hub=$HubUrl"
 
@@ -257,26 +321,19 @@ if ($DryRun) {
         $HubSecret = "<dry-run-generated-CF_OPT_HUB_SECRET>"
     }
 } else {
-    Write-Output "==> [2/5] 检查 Python 3 环境..."
-    $PyCmd = Resolve-PythonCommand
-    if ($PyCmd.Count -eq 0) {
-        Fail-WithHint "未检测到 Python 3" "请先安装 Python 3.10+ (winget install Python.Python.3.12) 后重试"
-    }
+    Write-Output "==> [2/5] 查找或获取 cf-opt.exe 静态二进制..."
+    $CfOptBin = Resolve-CfOptBinary -ExplicitBin $BinPath -RepoRoot $RootDir -ArchName $ArchName -Proxy $ProxyUrl
 
     if ((Test-Path -LiteralPath $EnvFile) -or (Test-Path -LiteralPath $AuthFile)) {
         Write-Output "==> [3/5] 检测到已有节点配置，将以幂等模式保留路由与密钥并补齐 Hub 心跳..."
     } else {
-        Write-Output "==> [3/5] 首次接入，将通过 scripts/install.py 完成二进制下载、隧道授权与服务初始化..."
+        Write-Output "==> [3/5] 首次接入，将通过 cf-opt.exe install 完成二进制下载、隧道授权与服务初始化..."
     }
 
-    Write-Output "==> [4/5] 执行 scripts/install.py..."
-    $InstallScript = Join-Path $RootDir "scripts\install.py"
-    $PyArgs = @()
-    if ($PyCmd.Count -gt 1) {
-        $PyArgs += $PyCmd[1..($PyCmd.Count - 1)]
-    }
-    $PyArgs += @(
-        $InstallScript,
+    Write-Output "==> [4/5] 执行 $CfOptBin install..."
+    $InstallArgs = @(
+        "install",
+        "--root", $RootDir,
         "--step", "all",
         "--mode", $Mode,
         "--domain", $BaseDomain,
@@ -288,14 +345,14 @@ if ($DryRun) {
         "--non-interactive",
         "--preserve-existing"
     )
-    if ($TunnelName) { $PyArgs += @("--tunnel", $TunnelName) }
-    if ($LanIp) { $PyArgs += @("--lan-ip", $LanIp) }
-    if ($ProxyUrl) { $PyArgs += @("--proxy", $ProxyUrl) }
-    if ($InstallService) { $PyArgs += "--install-service" }
+    if ($TunnelName) { $InstallArgs += @("--tunnel", $TunnelName) }
+    if ($LanIp) { $InstallArgs += @("--lan-ip", $LanIp) }
+    if ($ProxyUrl) { $InstallArgs += @("--proxy", $ProxyUrl) }
+    if ($InstallService) { $InstallArgs += "--install-service" }
 
-    & $PyCmd[0] @PyArgs
+    & $CfOptBin @InstallArgs
     if ($LASTEXITCODE -ne 0) {
-        Fail-WithHint "install.py 执行失败 (code=$LASTEXITCODE)" "若因网络或 Cloudflare 授权中断，可追加 --proxy 或先手动运行 py -3 scripts/install.py --step login 后重跑本脚本（幂等安全）"
+        Fail-WithHint "cf-opt.exe install 执行失败 (code=$LASTEXITCODE)" "若因网络或 Cloudflare 授权中断，可追加 --proxy 或先手动运行 $CfOptBin install --step login 后重跑本脚本（幂等安全）"
     }
 
     if (Test-Path -LiteralPath $EnvFile) {
@@ -307,7 +364,7 @@ if ($DryRun) {
 
     $HubSecret = Read-KvFile $AuthFile "CF_OPT_HUB_SECRET"
     if (-not $HubSecret) {
-        Fail-WithHint "未能从 $AuthFile 读取 CF_OPT_HUB_SECRET" "请检查 optimizer/state/auth.env 或重跑 scripts/install.py"
+        Fail-WithHint "未能从 $AuthFile 读取 CF_OPT_HUB_SECRET" "请检查 optimizer/state/auth.env 或重跑 $CfOptBin install"
     }
 }
 

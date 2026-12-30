@@ -121,38 +121,40 @@ git clone <your-repo-url> "$env:USERPROFILE\.cf-tunnel-kit"; New-Item -ItemType 
 若希望手动执行命令行部署，请确认具备以下条件：
 
 - 一个已将权威 NS（Name Server，域名服务器）托管在 Cloudflare 的域名（下文统一以 `example.com` 占位）
-- **原生模式（macOS / Windows / 轻量 Linux）**：Python 3.10 及以上版本，**无需安装 Docker**
+- **Go 静态单二进制（推荐，零依赖免 Python）**：直接下载或交叉编译 `cf-opt`（含 `serve` 守护引擎、`install` 安装器与全部 CLI 子命令；Linux / macOS / Windows 全平台通用）
+- **Python 兼容模式（旧版兼容）**：Python 3.10 及以上版本
 - **Docker 模式（Linux / NAS / Docker Desktop）**：Docker 与 Docker Compose v2，Linux 下建议当前用户已加入 `docker` 用户组
 
-### 使用跨平台安装器一键部署（推荐手动方式）
+### 使用 Go 单二进制 `cf-opt install` 一键部署（推荐）
 
-在 Linux、macOS 或 Windows 上克隆仓库后，可直接运行统一 Python 安装器 `scripts/install.py`（Linux 自动选用 Docker 模式，macOS / Windows 自动选用免 Docker 原生守护模式）：
+Go 版 `cf-opt` 将控制面服务（`cf-opt serve` / `cf-optimizer`）、全平台安装器（`cf-opt install`）与命令行工具（`status` / `scan` / `routes` / `hub` / `export`）合为单一零依赖静态二进制：
 
-**（1）克隆仓库**
+**（1）获取或编译 `cf-opt`**
 
 ```bash
-git clone <your-repo-url> cf-tunnel-kit
-cd cf-tunnel-kit
+# 从源码编译本机或五平台静态二进制（CGO_ENABLED=0 + timetzdata）
+make build        # 生成 ./build/cf-opt
+make build-all    # 生成 ./dist/cf-opt-{linux,darwin}-{amd64,arm64} 与 cf-opt-windows-{amd64,arm64}.exe
 ```
 
 **（2）运行跨平台安装器**
 
-macOS / Linux 执行：
+Linux / macOS 执行：
 
 ```bash
-python3 scripts/install.py --install-service
+./build/cf-opt install --install-service
 ```
 
 Windows PowerShell 执行：
 
 ```powershell
-py -3 scripts/install.py --install-service
+.\build\cf-opt.exe install --install-service
 ```
 
-脚本会自动识别系统与架构（`amd64` / `arm64`）并下载官方 `cloudflared` 与 `CloudflareSpeedTest`，引导你完成一次浏览器授权、创建隧道、绑定首批域名、注册开机自启（`launchd` / `schtasks` / `systemd` / Docker Compose）并打印控制台登录密码。
+安装器支持全套非交互参数（如 `--mode native|docker`、`--domain`、`--mgmt-sub`、`--tunnel`、`--hub-url`、`--node-id`、`--lan-ip`、`--port`、`--dns-port`、`--proxy`、`--non-interactive`、`--preserve-existing`），会自动下载官方 `cloudflared` 与 `CloudflareSpeedTest`，完成浏览器授权、建隧道、写 `.env` 与 `optimizer/state/auth.env`、配置自启服务并输出管理密码与 Hub 心跳信息。
 
 > [!NOTE]
-> 如果你在 macOS 或 Windows 上明确希望使用 **Docker Desktop** 而非原生模式，可在执行 `install.py` 时追加 `--mode docker`，或手动拉取二进制后运行 `docker compose -f docker-compose.desktop.yml up -d`（目标服务地址需使用 `http://host.docker.internal:<端口>`）。
+> 仍保留 Python 跨平台安装器 `scripts/install.py`（`python3 scripts/install.py --install-service` / `py -3 scripts/install.py --install-service`）供旧环境兼容；若在 macOS 或 Windows 上希望使用 **Docker Desktop** 而非原生守护模式，可追加 `--mode docker` 或运行 `docker compose -f docker-compose.desktop.yml up -d`。
 
 ### Linux / NAS Shell 脚本分步部署
 
@@ -240,19 +242,24 @@ DEPLOY_ENV_FILE=.deploy.node2.env ./scripts/deploy-nas.sh
 
 ### CLI 命令行速查
 
-`cli/cf-opt` 已软链至 `~/.local/bin/cf-opt`，且已内置打包进 `cf-optimizer` 容器镜像（`/usr/local/bin/cf-opt`）。若宿主机未安装 Python 3（如精简容器宿主机），可直接通过 `docker exec cf-optimizer cf-opt status` 调用，与 Web 面板共享同一套后端接口与回滚保护机制：
+Go 单二进制 `cf-opt` 已在安装时自动软链至 `~/.local/bin/cf-opt`（Windows 为 `cf-opt.cmd`），并直接作为容器入口打包进 `cf-optimizer` 镜像（`/usr/local/bin/cf-opt` 与 `/usr/local/bin/cf-optimizer`）；宿主机即使无 Python 3 也可直接运行，或通过 `docker exec cf-optimizer cf-opt status` 调用，支持 `--node <ID>` 通过 Hub 代理操作远端节点：
 
 | 命令 | 功能说明 |
 | --- | --- |
-| `cf-opt status` | 查看访客端与回源端当前生效节点、机房、传输协议及实时 RTT（Round-Trip Time，往返时延） |
-| `cf-opt scan [all\|eyeball\|tunnel]` | 立即同步执行全链路、访客端或回源端测速并输出结果榜单 |
-| `cf-opt use-eyeball <IP\|auto>` | 手动验活并锁定指定访客端优选 IP，或恢复自动择优模式 |
-| `cf-opt use-tunnel <EDGES\|auto\|cf-default>` | 锁定回源 Edge 节点或模式，支持追加 `--protocol http2\|quic\|auto` 与 `--ip-version 4\|6\|auto` |
-| `cf-opt routes list` | 列出当前 `config.yml` 中所有生效路由及核心保护标记 |
-| `cf-opt routes discover [--all]` | 扫描宿主机运行中 Docker 容器与监听端口（加 `--all` 显示含敏感在内的全部端口） |
-| `cf-opt routes set <host> <service>` | 新增或修改路由（支持 `--no-dns`、`--overwrite-dns`、`--no-tls-verify`、`--host-header`） |
-| `cf-opt routes delete <hostname>` | 删除指定路由并安全重载 `cloudflared`（修改或删除核心保护路由需加 `--yes`） |
-| `cf-opt export [clash\|surge\|hosts]` | 在终端输出包含当前全部受管域名的客户端接入配置片段 |
+| `cf-opt serve` | 启动控制面服务端（Web UI、API、Hub、DNS 与调度器） |
+| `cf-opt install [flags]` | 跨平台安装器（支持 `--step fetch\|login\|setup\|service\|all` 与 `--non-interactive`） |
+| `cf-opt status [--node ID]` | 查看访客端与回源端当前生效节点、机房、传输协议及实时 RTT（Round-Trip Time，往返时延） |
+| `cf-opt scan [all\|eyeball\|tunnel] [--no-switch] [--node ID]` | 立即同步执行全链路、访客端或回源端测速并输出结果榜单 |
+| `cf-opt use-eyeball <IP\|auto> [--node ID]` | 手动验活并锁定指定访客端优选 IP，或恢复自动择优模式 |
+| `cf-opt use-tunnel <EDGES\|auto\|cf-default> [--node ID]` | 锁定回源 Edge 节点或模式，支持追加 `--protocol http2\|quic\|auto` 与 `--ip-version 4\|6\|auto` |
+| `cf-opt routes list [--node ID]` | 列出当前 `config.yml` 中所有生效路由及核心保护标记 |
+| `cf-opt routes discover [--all] [--node ID]` | 扫描宿主机运行中 Docker 容器与监听端口（加 `--all` 显示含敏感在内的全部端口） |
+| `cf-opt routes set <host> <service> [--node ID]` | 新增或修改路由（支持 `--no-dns`、`--overwrite-dns`、`--no-tls-verify`、`--host-header`） |
+| `cf-opt routes delete <hostname> [--yes] [--node ID]` | 删除指定路由并安全重载 `cloudflared`（修改或删除核心保护路由需加 `--yes`） |
+| `cf-opt export [clash\|surge\|hosts] [--node ID]` | 在终端输出包含当前全部受管域名的客户端接入配置片段 |
+| `cf-opt hub overview [--json]` | 查看 Hub 总控全局节点健康表或 JSON |
+| `cf-opt hub scan-all [all\|eyeball\|tunnel] [--no-switch]` | 触发 Hub 所有在线节点并发测速 |
+| `cf-opt version` | 查看当前二进制版本与 Git 提交信息 |
 
 ## 多节点统一控制台
 
@@ -299,7 +306,7 @@ DEPLOY_ENV_FILE=.deploy.node2.env ./scripts/deploy-nas.sh
 
 **第一步：在新机器上运行一键接入脚本**
 
-脚本会自动检测平台、调用 `scripts/install.py` 完成隧道与 `cf-optimizer` 安装（已安装节点重跑幂等，不会覆盖已有证书、路由或密码），自动写入 `CF_OPT_HUB_SECRET`、`CF_OPT_HUB_URL` 与 `CF_OPT_NODE_ID`，并在结尾输出节点 JSON：
+脚本会自动检测平台、查找或下载零依赖 `cf-opt` 静态二进制并调用 `cf-opt install` 完成隧道与控制面初始化（已安装节点重跑幂等，不会覆盖已有证书、路由或密码；也可通过 `--bin` 指定本地二进制路径），自动写入 `CF_OPT_HUB_SECRET`、`CF_OPT_HUB_URL` 与 `CF_OPT_NODE_ID`，并在结尾输出节点 JSON：
 
 - **Linux / macOS**：
 
@@ -431,29 +438,35 @@ cf-tunnel-kit/
 ├── assets/
 │   ├── logo.svg                    # Apple 圆角玻璃质感项目图标
 │   └── console-preview.svg         # Web 控制台高清矢量界面预览图
+├── cmd/cf-opt/                     # Go 统一单二进制入口（serve / install / CLI 子命令）
+├── internal/                       # 零外部依赖 Go 核心模块（config/auth/engine/hub/web/cli/installer 等）
 ├── cli/
-│   ├── cf-opt                      # Linux / macOS 命令行工具（支持状态、测速、路由与规则导出）
+│   ├── cf-opt                      # Python 兼容版 CLI（供旧环境保留）
 │   └── cf-opt.cmd                  # Windows CMD / PowerShell 命令行包装器
 ├── config/
 │   ├── config.yml.example          # Cloudflare Tunnel Ingress 路由模板
 │   └── edge.env.example            # 回源节点与传输协议动态参数模板
 ├── docker/
 │   ├── cloudflared.Dockerfile      # 基于官方静态二进制与 debian:12 的隧道镜像
-│   ├── optimizer.Dockerfile        # 集成 Python 3.11、curl 与 CloudflareST 的控制镜像
+│   ├── optimizer.Dockerfile        # Go 多阶段静态编译 + debian:12-slim 单二进制控制镜像
 │   └── entrypoint-cloudflared.sh   # 读取 edge.env 动态注入 --edge 与 --protocol 的启动脚本
 ├── optimizer/
 │   ├── auth.env.example            # 管理密码、Bearer Token 与签名密钥模板
-│   ├── app/                        # 零外部依赖 Python 后端核心模块
-│   ├── web/                        # 独立静态前端（index.html、styles.css、app.js）
+│   ├── app/                        # Python 兼容版后端核心模块
+│   ├── web/                        # 独立静态前端（index.html、styles.css、app.js，Go 通过 embed.FS 内嵌）
 │   └── tests/
-│       └── test_optimizer.py       # 全链路单元测试套件
+│       └── test_optimizer.py       # 单元测试与 Python-Go 双端契约测试套件
 ├── scripts/
-│   ├── install.py                  # 全平台（Linux / macOS / Windows）统一一键安装与自启注册器
+│   ├── install.py                  # Python 兼容版跨平台安装器
+│   ├── join-hub.sh                 # Linux / macOS 一键接入 Hub 脚本（自动使用/下载 Go 版 cf-opt）
+│   ├── join-hub.ps1                # Windows 一键接入 Hub 脚本（自动使用/下载 Go 版 cf-opt.exe）
 │   ├── fetch-binaries.sh           # Linux / macOS 架构探测与二进制下载脚本
 │   ├── init-tunnel.sh              # Linux / NAS Docker 引导与自动授权建隧道脚本
 │   └── deploy-nas.sh               # 本地单测校验与远端 NAS 无损增量发布脚本
 ├── .agents/skills/cf-tunnel-nas/   # AI 代理全平台一键安装与排障 Skill
 ├── .deploy.env.example             # 远端发布配置模板
+├── Makefile                        # Go 本机/五平台静态交叉编译与测试任务
+├── go.mod                          # Go 模块定义（零外部依赖）
 ├── docker-compose.yml              # Linux / NAS 宿主机网络双容器编排文件
 └── docker-compose.desktop.yml      # macOS / Windows Docker Desktop 兼容编排文件
 ```
@@ -478,17 +491,24 @@ cf-tunnel-kit/
 
 ## 本地开发与测试
 
-项目自带不依赖外部网络和线上 Cloudflare 账号的完整单元测试套件 [optimizer/tests/test_optimizer.py](optimizer/tests/test_optimizer.py)，覆盖参数防注入、Prometheus 解析、防抖与冷却状态机、隧道与路由双自动回滚、服务发现分类、DNS 报文字节级编解码、会话鉴权以及静态资源 MIME（Multipurpose Internet Mail Extensions，多用途互联网邮件扩展类型）托管。
+项目采用 **Go 主实现 + Python 兼容/契约测试** 双轨验证，Go 核心代码零外部依赖（仅用标准库），Docker 控制镜像采用 Go 多阶段静态编译（`debian:12-slim` 运行单二进制 `cf-optimizer` + `cfst`），同时自带不依赖外部网络和线上 Cloudflare 账号的 Go 单测与 Python-Go 双端契约对照测试：
 
 ```bash
+# Go 静态检查、竞态检测与全量单元测试（零外部依赖）
+go vet ./...
+go test -race -count=1 ./...
+
+# 五平台静态交叉编译（产物位于 dist/）
+make build-all
+
 # Python 字节码语法静态检查
 python3 -m py_compile optimizer/app/*.py optimizer/tests/*.py scripts/install.py cli/cf-opt
 
-# 运行全部单元测试
+# 运行全部 Python 单元测试（含 Python-Go 32 项双端契约测试与 Hub/CLI/Installer 测试）
 python3 -m unittest discover -s optimizer/tests -v
 
 # Shell 脚本语法静态检查
-sh -n docker/entrypoint-cloudflared.sh
+sh -n docker/entrypoint-cloudflared.sh scripts/join-hub.sh
 bash -n scripts/fetch-binaries.sh scripts/init-tunnel.sh scripts/deploy-nas.sh
 ```
 
